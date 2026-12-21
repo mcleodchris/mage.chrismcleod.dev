@@ -29,7 +29,7 @@ Mage handles image uploads, Micropub posts and Bridgy cross-posting for photos a
 5. Start the server: `npm start`
 
 ### Required Environment Variables
-- `SHARED_SECRET` (Bearer token for protected routes, including the notes webhook)
+- `SHARED_SECRET` (Bearer token for protected routes, including both notes endpoints)
 - `COSMOS_CONNECTION_STRING`, `COSMOS_DATABASE`, `COSMOS_CONTAINER` (Azure Cosmos DB)
 - `STORAGE_ACCOUNT`, `STORAGE_KEY`, `CONTAINER_NAME` (Azure Blob Storage)
 - `BUNNY_CONTAINER`, `BUNNY_ACCESS_KEY`, `BUNNY_REGION` (Bunny Storage)
@@ -48,6 +48,7 @@ Send `Authorization: Bearer <SHARED_SECRET>` to protected routes. The photo webh
 - `GET /images/image/:index` — Get image metadata by index
 - `POST /photos/webhook` — Netlify webhook for photo feed updates
 - [`POST /notes/webhook`](#cross-posting-notes) — Initialize, preview or cross-post notes with Bridgy (Bearer required)
+- [`GET /notes/syndication`](#syndication-links) — List confirmed Mastodon and Bluesky copies of notes (Bearer required)
 - `GET /api-docs` — Swagger/OpenAPI documentation
 - `GET /openapi.json` — Machine-readable API specification
 
@@ -64,7 +65,7 @@ Replace `<your_token>` with your Bearer token, and `image.jpg` with your image f
 
 ## Cross-posting notes
 
-Mage reads [the notes JSON Feed](https://chrismcleod.dev/follow/notes/feed.json) on each run. It sends [Bridgy Publish](https://brid.gy/about#publish-webmention) one form-encoded Webmention per destination. The only fields are the canonical note URL as `source` and `https://brid.gy/publish/mastodon` or `https://brid.gy/publish/bluesky` as `target`. Bridgy reads the public note's microformats and publication links. Mage ignores `_posse` and needs no social network credentials.
+The notes webhook reads [the notes JSON Feed](https://chrismcleod.dev/follow/notes/feed.json) to find new notes. It sends [Bridgy Publish](https://brid.gy/about#publish-webmention) one form-encoded Webmention per destination. The only fields are the canonical note URL as `source` and `https://brid.gy/publish/mastodon` or `https://brid.gy/publish/bluesky` as `target`. Bridgy reads the public note's microformats and publication links. Mage ignores `_posse` and needs no social network credentials.
 
 ### Configuration
 
@@ -117,6 +118,37 @@ In the website's `.github/workflows/deploy-to-bunny.yml`, add this step after `D
 - Webmention requests time out after 20 seconds. Successful HTTP 2xx responses are saved immediately. The external request and database write cannot be made atomic. After a crash or lost response, a later call can resubmit the same source and target. If [Bridgy confirms previous publication](https://github.com/snarfed/bridgy/blob/main/publish.py) with an already-published error and original post URL, Mage records success and reports `already-published`.
 - A completed call returns 200. A publish with failed, deferred or busy work returns 503 with `Retry-After` in seconds. Inspect `actions` for the destination, outcome, HTTP status or network error, and `retryAt` in Unix milliseconds. Storage errors return 500 or 503. Logs omit tokens and response bodies.
 - A 429 or failed response with `Retry-After` pauses that destination. Transient failures back off from one minute to one hour. Other 4xx rejections wait one hour by default. Check the page and Bridgy account for persistent rejections. After the delay, rerun the step or use a later deployment. Mage has no background timer. Pending deliveries survive feed rotation. Trigger the webhook often enough to see every new note before it leaves the feed.
+
+### Syndication links
+
+Use `GET /notes/syndication` from the website build to match each canonical note `url` with its public copies. Use each `syndicationUrl` as the `href` of a link with `class="u-syndication"`. Keep the Bearer token out of client-side code.
+
+```bash
+curl --fail-with-body --silent --show-error \
+  -H "Authorization: Bearer ${MAGE_API_TOKEN:?}" \
+  https://mage.chrismcleod.dev/notes/syndication
+```
+
+The response is a JSON array with one entry per note and confirmed destination. For example, a note published to both accounts would yield the following response.
+
+```json
+[
+  {
+    "url": "https://chrismcleod.dev/notes/202612211544/",
+    "destination": "mastodon",
+    "syndicationUrl": "https://social.lol/@chrisplusplus/123456789"
+  },
+  {
+    "url": "https://chrismcleod.dev/notes/202612211544/",
+    "destination": "bluesky",
+    "syndicationUrl": "https://bsky.app/profile/chrismcleod.dev/post/3example12345"
+  }
+]
+```
+
+Mage saves the first valid link from Bridgy's `Location` header or JSON `url` field on the destination's existing Cosmos DB record when marking it `sent`. For confirmed duplicates it uses `original.url`. Mage accepts only HTTPS post permalinks for `social.lol/@chrisplusplus` and `bsky.app/profile/chrismcleod.dev`. It checks the links again on read and never stores the response body.
+
+The endpoint reads Cosmos DB only. A confirmed copy appears even while the other destination is pending, and remains available after the note leaves the feed. Photos, baseline records, pending deliveries and deliveries without a valid URL are omitted. If there are no matching copies, Mage returns `200` with `[]`. A successful delivery without a usable link stays sent. Older records require no migration, backfill or republication.
 
 ## Data Flow & Integrations
 - Uploaded images are saved to `saved/` (temp), then uploaded to Bunny Storage (default) and optionally Azure Blob Storage.

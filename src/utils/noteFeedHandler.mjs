@@ -1,4 +1,9 @@
-import { destinations, retryAfterSeconds, sendWebmention } from "./bridgy.mjs";
+import {
+    destinations,
+    retryAfterSeconds,
+    sendWebmention,
+    validatedSyndicationUrl,
+} from "./bridgy.mjs";
 import log from "./logger.mjs";
 
 const source = "chrismcleod.dev";
@@ -87,6 +92,25 @@ function permalinkMinute(url) {
 
 function deliveryId(url, destination) {
     return `note-${permalinkMinute(url)}-${destination}`;
+}
+
+/** Read confirmed copies, including notes that have rotated out of the feed. */
+export async function listNoteSyndications(container) {
+    const { resources } = await container.items
+        .query({
+            query: `SELECT c.url, c.destination, c.syndicationUrl FROM c
+            WHERE c.type = "note" AND c.source = @source AND c.state = "sent"
+            AND IS_STRING(c.syndicationUrl)`,
+            parameters: [{ name: "@source", value: source }],
+        })
+        .fetchAll();
+
+    const copies = new Map();
+    for (const { url, destination, syndicationUrl } of resources) {
+        if (!validNoteUrl(url) || !validatedSyndicationUrl(destination, syndicationUrl)) continue;
+        copies.set(deliveryId(url, destination), { url, destination, syndicationUrl });
+    }
+    return [...copies.values()];
 }
 
 function waitingDelivery({ url, datePublished }, destination) {
@@ -250,19 +274,18 @@ async function deliver(container, key, job, dryRun) {
             throw new NoteFeedError(503, "Could not confirm note delivery lease", leaseMs / 1000);
         }
 
-        const { ok, alreadyPublished, status, error, retryAfter } = await sendWebmention(
-            url,
-            destination,
-            {
+        const { ok, alreadyPublished, syndicationUrl, status, error, retryAfter } =
+            await sendWebmention(url, destination, {
                 signal: AbortSignal.timeout(sendTimeoutMs),
                 redirect: "error",
-            },
-        );
+                captureSyndicationUrl: true,
+            });
         if (ok || alreadyPublished) {
             await save(container, key, {
                 ...claimed,
                 state: "sent",
                 status,
+                syndicationUrl,
                 retryAt: undefined,
                 error: undefined,
             });
