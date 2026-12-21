@@ -4,6 +4,7 @@ import test from "node:test";
 import express from "express";
 import { authenticate } from "../src/middleware/auth.mjs";
 import notesRouter from "../src/routes/notes.mjs";
+import { validatedSyndicationUrl } from "../src/utils/bridgy.mjs";
 import log from "../src/utils/logger.mjs";
 import { processNoteFeed } from "../src/utils/noteFeedHandler.mjs";
 import { processPhotoFeed } from "../src/utils/photoFeedHandler.mjs";
@@ -12,6 +13,8 @@ import swaggerSpec from "../src/utils/swaggerSpec.mjs";
 const notesFeed = "https://chrismcleod.dev/follow/notes/feed.json";
 const photoFeed = "https://chrismcleod.photos/feed.json";
 const webmention = "https://brid.gy/publish/webmention";
+const mastodonUrl = "https://social.lol/@chrisplusplus/123456789";
+const blueskyUrl = "https://bsky.app/profile/chrismcleod.dev/post/3example12345";
 const now = Date.parse("2026-06-01T10:00:00Z");
 const minute = 60_000;
 
@@ -41,13 +44,19 @@ function cosmos(key = "id") {
             },
             query({ query, parameters }) {
                 const args = Object.fromEntries(parameters.map(({ name, value }) => [name, value]));
+                const syndication = query.includes("IS_STRING(c.syndicationUrl)");
+                if (syndication) {
+                    assert.ok(query.includes('c.type = "note"'));
+                    assert.ok(query.includes("c.source = @source"));
+                    assert.ok(query.includes('c.state = "sent"'));
+                }
                 const resources = [...docs.values()].filter((doc) => {
                     if (query.includes("c.id = @id")) return doc.id === args["@id"];
-                    return (
-                        doc.type === "note" &&
-                        doc.source === args["@source"] &&
-                        (doc.state !== "sent" || args["@urls"].includes(doc.url))
-                    );
+                    if (doc.type !== "note" || doc.source !== args["@source"]) return false;
+                    if (syndication) {
+                        return doc.state === "sent" && typeof doc.syndicationUrl === "string";
+                    }
+                    return doc.state !== "sent" || args["@urls"].includes(doc.url);
                 });
                 return { fetchAll: async () => ({ resources: structuredClone(resources) }) };
             },
@@ -184,6 +193,129 @@ test("uses the canonical URL only, accepts 200 and 201, ignores edits and duplic
     ];
     assert.deepEqual((await run("publish")).actions, []);
     assert.deepEqual(container.docs, before);
+    assert.equal(posts.length, 2);
+});
+
+test("stores a valid Location first and falls back to the JSON url for an unusable header", async (t) => {
+    const { run, fake, container, logs } = await initialized(t);
+    fake.send = (destination) =>
+        destination === "mastodon"
+            ? Response.json(
+                  { url: `${mastodonUrl}99`, account: "private-account" },
+                  { status: 201, headers: { Location: mastodonUrl } },
+              )
+            : Response.json(
+                  { url: blueskyUrl, account: "private-account" },
+                  { headers: { Location: "https://example.org/private-header" } },
+              );
+    const result = await run("publish");
+    const docs = [...container.docs.values()];
+    assert.deepEqual(
+        docs
+            .filter((doc) => doc.syndicationUrl)
+            .map((doc) => [doc.destination, doc.state, doc.syndicationUrl]),
+        [
+            ["mastodon", "sent", mastodonUrl],
+            ["bluesky", "sent", blueskyUrl],
+        ],
+    );
+    assert.doesNotMatch(
+        JSON.stringify([docs, result, logs]),
+        /private-account|private-header|12345678999/,
+    );
+});
+
+test("only the expected account's canonical post links are usable for each destination", () => {
+    for (const [destination, url] of [
+        ["mastodon", mastodonUrl],
+        ["bluesky", blueskyUrl],
+    ]) {
+        for (const invalid of [
+            null,
+            [url],
+            { url },
+            url.replace("https:", "http:"),
+            url.replace("https://", "https://user:pass@"),
+            url.replace(/(https:\/\/[^/]+)/, "$1.evil.test"),
+            url.replace(/(https:\/\/[^/]+)/, "$1:443"),
+            url.replace(/(https:\/\/[^/]+)/, "$1/other/.."),
+            url.replace(/chrisplusplus|chrismcleod\.dev/, "other"),
+            url.slice(0, url.lastIndexOf("/")),
+            `${url}/extra`,
+            `${url}?token=secret`,
+            `${url}#fragment`,
+            `${url}%2f`,
+        ]) {
+            assert.equal(validatedSyndicationUrl(destination, invalid), undefined);
+        }
+    }
+    assert.equal(validatedSyndicationUrl("mastodon", `${mastodonUrl}abc`), undefined);
+    assert.equal(validatedSyndicationUrl("mastodon", blueskyUrl), undefined);
+    assert.equal(validatedSyndicationUrl("bluesky", mastodonUrl), undefined);
+    assert.equal(validatedSyndicationUrl("other", blueskyUrl), undefined);
+});
+
+test("successful deliveries without usable links stay sent and are never retried for a URL", async (t) => {
+    const { run, posts, fake, container, feed, advance, logs } = await initialized(t);
+    feed.items.push(note(2), note(3));
+    advance(minute);
+    const responses = [
+        new Response(null, { status: 204 }),
+        new Response("private-invalid-json", { status: 201 }),
+        Response.json(
+            { url: blueskyUrl },
+            { headers: { Location: `${mastodonUrl}?private-token` } },
+        ),
+        Response.json({ url: blueskyUrl.replace("chrismcleod.dev", "private-account") }),
+        Response.json({ url: mastodonUrl + "1".repeat(1000) }),
+        new Response(
+            new ReadableStream({
+                start(controller) {
+                    controller.error(new DOMException("private-timeout", "TimeoutError"));
+                },
+            }),
+        ),
+    ];
+    fake.send = () => responses.shift();
+    const result = await run("publish");
+    assert.equal(result.actions.length, 6);
+    assert.ok(result.actions.every((a) => a.outcome === "sent"));
+    const docs = [...container.docs.values()];
+    assert.ok(docs.every((doc) => !Object.hasOwn(doc, "syndicationUrl")));
+    assert.doesNotMatch(JSON.stringify([docs, result, logs]), /private-|bsky\.app|social\.lol/);
+    advance(60 * minute);
+    assert.deepEqual((await run("publish")).actions, []);
+    assert.equal(posts.length, 6);
+});
+
+test("recognized 400 and 409 duplicates retain only the validated original URL", async (t) => {
+    const { run, fake, container, logs, posts } = await initialized(t);
+    fake.send = (destination) => {
+        const mastodon = destination === "mastodon";
+        return Response.json(
+            {
+                error: "You've already published that page",
+                original: { url: mastodon ? mastodonUrl : blueskyUrl, account: "private-account" },
+                url: "https://example.org/private-body",
+            },
+            { status: mastodon ? 400 : 409, headers: { Location: `${mastodonUrl}99` } },
+        );
+    };
+    const { actions } = await run("publish");
+    assert.deepEqual(
+        actions.map((a) => a.outcome),
+        ["already-published", "already-published"],
+    );
+    const docs = [...container.docs.values()];
+    assert.deepEqual(
+        docs.filter((d) => d.state === "sent").map((d) => d.syndicationUrl),
+        [mastodonUrl, blueskyUrl],
+    );
+    assert.doesNotMatch(
+        JSON.stringify([docs, logs, actions]),
+        /private-|12345678999|already published/i,
+    );
+    assert.deepEqual((await run("publish")).actions, []);
     assert.equal(posts.length, 2);
 });
 
@@ -607,7 +739,8 @@ test("legacy and current photo receipts are untouched, new photos retain per-tar
         assert.equal(url, photoFeed);
         return Response.json({ items: [...old, fresh] });
     };
-    fake.send = (dest) => new Response(null, { status: dest === "mastodon" ? 200 : 400 });
+    fake.send = (dest) =>
+        Response.json({ url: mastodonUrl }, { status: dest === "mastodon" ? 200 : 400 });
     assert.deepEqual(await processPhotoFeed(container), [
         {
             type: "photo",
@@ -624,9 +757,9 @@ test("legacy and current photo receipts are untouched, new photos retain per-tar
     for (const [id, doc] of before) assert.deepEqual(container.docs.get(id), doc);
 });
 
-test("authenticated HTTP webhook requires an explicit mode and reports pending work safely", async (t) => {
+async function notesApi(t) {
     const localFetch = globalThis.fetch;
-    const { container, fake, feed, advance, logs, posts } = setup(t);
+    const env = setup(t);
     const app = express();
     const oldSecret = process.env.SHARED_SECRET;
     process.env.SHARED_SECRET = "local-test-token";
@@ -638,7 +771,7 @@ test("authenticated HTTP webhook requires an explicit mode and reports pending w
     app.use(
         "/notes",
         (req, _res, next) => {
-            req.database = { container: () => container };
+            req.database = { container: () => env.container };
             next();
         },
         notesRouter,
@@ -646,12 +779,20 @@ test("authenticated HTTP webhook requires an explicit mode and reports pending w
     const server = app.listen(0, "127.0.0.1");
     t.after(() => server.close());
     await once(server, "listening");
+    const base = `http://127.0.0.1:${server.address().port}/notes`;
     const call = (body, token = "Bearer local-test-token") =>
-        localFetch(`http://127.0.0.1:${server.address().port}/notes/webhook`, {
+        localFetch(`${base}/webhook`, {
             method: "POST",
             body: JSON.stringify(body),
             headers: { "Content-Type": "application/json", Authorization: token },
         });
+    const syndication = (token = "Bearer local-test-token") =>
+        localFetch(`${base}/syndication`, { headers: token ? { Authorization: token } : {} });
+    return { ...env, call, syndication };
+}
+
+test("authenticated HTTP webhook requires an explicit mode and reports pending work safely", async (t) => {
+    const { container, fake, feed, advance, logs, posts, call } = await notesApi(t);
     assert.equal((await call({ mode: "initialize" }, "")).status, 401);
     assert.equal((await call({ mode: "initialize" }, "Bearer bad-token")).status, 401);
     for (const body of [{}, { mode: "invalid" }, { mode: "publish", dryRun: true }])
@@ -690,6 +831,101 @@ test("authenticated HTTP webhook requires an explicit mode and reports pending w
         (await error.text()) + logs.join(""),
         /private-credential|bad-token|local-test-token/,
     );
+});
+
+test("GET /notes/syndication requires Bearer auth and returns each confirmed copy as it succeeds", async (t) => {
+    const { syndication, call, fake, feed, advance, posts, container } = await notesApi(t);
+    assert.equal((await syndication("")).status, 401);
+    assert.equal((await syndication("Bearer wrong-token")).status, 401);
+    assert.deepEqual(await (await syndication()).json(), []);
+    assert.equal((await call({ mode: "initialize" })).status, 200);
+    advance(minute);
+    feed.items.push(note(1));
+    fake.send = (dest) =>
+        dest === "mastodon"
+            ? new Response(null, { status: 201, headers: { Location: mastodonUrl } })
+            : Response.json(
+                  { url: blueskyUrl },
+                  { status: 503, headers: { Location: blueskyUrl } },
+              );
+    assert.equal((await call({ mode: "publish" })).status, 503);
+    const first = await syndication();
+    assert.equal(first.status, 200);
+    assert.match(first.headers.get("content-type"), /application\/json/);
+    const mastodon = { url: note(1).url, destination: "mastodon", syndicationUrl: mastodonUrl };
+    assert.deepEqual(await first.json(), [mastodon]);
+    assert.ok(!container.docs.get("note-202606011001-bluesky").syndicationUrl);
+
+    feed.items = [note(-1)];
+    advance(minute);
+    fake.send = () => Response.json({ url: blueskyUrl });
+    assert.equal((await call({ mode: "publish" })).status, 200);
+    const before = structuredClone(container.docs);
+    assert.deepEqual(await (await syndication()).json(), [
+        mastodon,
+        { url: note(1).url, destination: "bluesky", syndicationUrl: blueskyUrl },
+    ]);
+    assert.deepEqual(container.docs, before);
+    assert.equal(posts.length, 3);
+});
+
+test("syndication reads skip old, unrelated, pending and invalid records without backfilling", async (t) => {
+    const { syndication, container } = await notesApi(t);
+    const valid = { url: note(1).url, destination: "bluesky", syndicationUrl: blueskyUrl };
+    const records = [
+        {},
+        { id: "duplicate" },
+        { url: note(2).url, syndicationUrl: undefined },
+        { url: note(3).url, type: "photo" },
+        { url: note(4).url, type: "notes-baseline" },
+        { url: note(5).url, type: "notes-destination" },
+        { url: note(6).url, source: "chrismcleod.photos" },
+        { url: note(7).url, state: "waiting" },
+        { url: note(8).url, state: "failed" },
+        { url: note(9).url, state: "sending" },
+        { url: note(10).url, syndicationUrl: mastodonUrl },
+        { url: note(11).url, destination: "other" },
+        { url: note(12).url, syndicationUrl: `${blueskyUrl}?secret` },
+        { url: "https://example.org/notes/202606011001/" },
+    ];
+    for (const [index, fields] of records.entries()) {
+        await container.items.create({
+            id: String(index),
+            type: "note",
+            source: "chrismcleod.dev",
+            state: "sent",
+            status: 409,
+            ...valid,
+            ...fields,
+        });
+    }
+    const before = structuredClone(container.docs);
+    assert.deepEqual(await (await syndication()).json(), [valid]);
+    assert.deepEqual(container.docs, before);
+    assert.equal(globalThis.fetch.mock.callCount(), 0);
+});
+
+test("syndication lookup reports storage errors without exposing database details", async (t) => {
+    const { container, syndication, logs } = await notesApi(t);
+    for (const code of [429, 500]) {
+        container.items.query = () => {
+            throw Object.assign(new Error("private-credential"), { code, retryAfterInMs: 1100 });
+        };
+        const response = await syndication();
+        assert.equal(response.status, code === 429 ? 503 : 500);
+        assert.equal(response.headers.get("Retry-After"), code === 429 ? "2" : null);
+        assert.doesNotMatch((await response.text()) + logs.join(""), /private-credential/);
+    }
+});
+
+test("OpenAPI describes the authenticated three-field syndication array", () => {
+    const operation = swaggerSpec.paths["/notes/syndication"].get;
+    assert.deepEqual(operation.security, [{ bearerAuth: [] }]);
+    const { schema } = operation.responses[200].content["application/json"];
+    assert.equal(schema.type, "array");
+    assert.equal(schema.items.additionalProperties, false);
+    assert.deepEqual(schema.items.required, ["url", "destination", "syndicationUrl"]);
+    assert.deepEqual(schema.items.properties.destination.enum, ["mastodon", "bluesky"]);
 });
 
 test("OpenAPI advertises the Bearer security scheme and all three modes", () => {

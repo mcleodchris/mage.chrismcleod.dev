@@ -1,8 +1,14 @@
 import express from "express";
 import log from "../utils/logger.mjs";
-import { NoteFeedError, processNoteFeed } from "../utils/noteFeedHandler.mjs";
+import { listNoteSyndications, NoteFeedError, processNoteFeed } from "../utils/noteFeedHandler.mjs";
 
 const router = express.Router();
+
+function notesContainer(req) {
+    return req.database.container(
+        process.env.NOTES_CROSSPOST_CONTAINER || process.env.CROSSPOST_CONTAINER || "crosspost",
+    );
+}
 
 /**
  * @openapi
@@ -54,7 +60,7 @@ const router = express.Router();
  * /notes/webhook:
  *   post:
  *     summary: Process the chrismcleod.dev notes feed for Bridgy
- *     description: Initialize once without sending. Dry-run previews without writing or sending. Publish sends new notes and eligible retries only.
+ *     description: Initialize once without sending. Dry-run previews without writing or sending. Publish sends new notes and eligible retries only. Successful deliveries remain sent even if Bridgy supplies no usable permalink.
  *     tags: [Notes]
  *     security:
  *       - bearerAuth: []
@@ -109,10 +115,7 @@ router.post("/webhook", async (req, res) => {
         return res.status(400).json({ error: "Provide only mode in a JSON object" });
     }
     try {
-        const container = req.database.container(
-            process.env.NOTES_CROSSPOST_CONTAINER || process.env.CROSSPOST_CONTAINER || "crosspost",
-        );
-        const result = await processNoteFeed(container, req.body.mode);
+        const result = await processNoteFeed(notesContainer(req), req.body.mode);
         const pending = result.actions.filter((action) => action.retryAt);
         if (result.mode === "publish" && pending.length) {
             const next = Math.min(...pending.map((action) => action.retryAt));
@@ -130,16 +133,73 @@ router.post("/webhook", async (req, res) => {
         });
         return res.json(result);
     } catch (error) {
-        const failure = error instanceof NoteFeedError ? error : storageError(error);
-        log.error("Notes webhook failed", {
-            status: failure.status,
-            reason: failure.message,
-            cosmosStatus: typeof error.code === "number" ? error.code : undefined,
-        });
-        if (failure.retryAfter) res.set("Retry-After", String(failure.retryAfter));
-        return res.status(failure.status).json({ error: failure.message });
+        return sendNotesError(res, "Notes webhook failed", error);
     }
 });
+
+/**
+ * @openapi
+ * /notes/syndication:
+ *   get:
+ *     summary: List confirmed copies of notes for u-syndication links
+ *     description: Reads stored deliveries only. Returns one entry per note and successful destination with a validated public permalink. Older deliveries without a URL are omitted.
+ *     tags: [Notes]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Confirmed copies, or an empty array if none are available
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: array
+ *               items:
+ *                 type: object
+ *                 additionalProperties: false
+ *                 required: [url, destination, syndicationUrl]
+ *                 properties:
+ *                   url:
+ *                     type: string
+ *                     format: uri
+ *                     example: https://chrismcleod.dev/notes/202612211544/
+ *                   destination:
+ *                     type: string
+ *                     enum: [mastodon, bluesky]
+ *                     example: mastodon
+ *                   syndicationUrl:
+ *                     type: string
+ *                     format: uri
+ *                     example: https://social.lol/@chrisplusplus/123456789
+ *       401:
+ *         description: Missing or invalid Bearer token
+ *       500:
+ *         description: Storage or configuration error
+ *       503:
+ *         description: Storage temporarily unavailable
+ *         headers:
+ *           Retry-After:
+ *             description: Seconds before retrying
+ *             schema:
+ *               type: integer
+ */
+router.get("/syndication", async (req, res) => {
+    try {
+        return res.json(await listNoteSyndications(notesContainer(req)));
+    } catch (error) {
+        return sendNotesError(res, "Notes syndication lookup failed", error);
+    }
+});
+
+function sendNotesError(res, message, error) {
+    const failure = error instanceof NoteFeedError ? error : storageError(error);
+    log.error(message, {
+        status: failure.status,
+        reason: failure.message,
+        cosmosStatus: typeof error.code === "number" ? error.code : undefined,
+    });
+    if (failure.retryAfter) res.set("Retry-After", String(failure.retryAfter));
+    return res.status(failure.status).json({ error: failure.message });
+}
 
 function storageError(error) {
     if (error.code === 429 || error.code === 503) {
