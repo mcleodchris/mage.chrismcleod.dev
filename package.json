@@ -5,7 +5,8 @@
   "main": "src/app.mjs",
   "type": "module",
   "scripts": {
-    "start": "node src/app.mjs"
+    "start": "node src/app.mjs",
+    "test": "node --test"
   },
   "dependencies": {
     "@11ty/eleventy-img": "7.0.0",
