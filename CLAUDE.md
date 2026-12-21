@@ -21,7 +21,7 @@ docker build -t mage .    # Build Docker image
 docker run -p 3000:3000 --env-file .env mage  # Run container
 ```
 
-**Note:** No test suite currently exists in this project.
+Run `npm test` for cross-posting tests with mocked external requests and in-memory storage. Run `npx biome check .` for lint and formatting checks.
 
 ### Continuous Integration
 
@@ -65,6 +65,8 @@ Required environment variables (see `.env` template):
 
 **Database & Storage:**
 - `COSMOS_CONNECTION_STRING`, `COSMOS_DATABASE`, `COSMOS_CONTAINER` - Azure Cosmos DB
+- `SHARED_SECRET` - Bearer token for protected routes including the notes webhook
+- `CROSSPOST_CONTAINER` - Photo and note records, defaults to `crosspost`. Optional `NOTES_CROSSPOST_CONTAINER` overrides storage for notes only.
 - `BUNNY_CONTAINER`, `BUNNY_ACCESS_KEY`, `BUNNY_REGION` - Bunny Storage (primary)
 - `STORAGE_ACCOUNT`, `STORAGE_KEY`, `CONTAINER_NAME` - Azure Blob (optional, currently disabled)
 
@@ -156,7 +158,7 @@ Required environment variables (see `.env` template):
 Winston logger ([utils/logger.mjs](src/utils/logger.mjs)):
 - Debug mode: `NODE_ENV !== 'production'`
 - Usage: `log.info()`, `log.debug()`, `log.error()`, `log.warn()`
-- Environment variables logged at debug level on startup (non-production only)
+- The notes webhook logs delivery outcomes without request credentials or upstream response bodies.
 
 ## Code Conventions
 
@@ -200,6 +202,7 @@ Winston logger ([utils/logger.mjs](src/utils/logger.mjs)):
 | `GET /images/list` | Bearer | List all image metadata from Cosmos DB |
 | `GET /images/image/:index` | Bearer | Get specific image by index |
 | `POST /photos/webhook` | None | Netlify webhook for photo feed processing |
+| `POST /notes/webhook` | Bearer | Initialize, preview or publish notes through Bridgy. See [safe first run](README.md#safe-first-run). |
 | `GET /api-docs` | None | Swagger/OpenAPI documentation |
 
 ## Common Patterns & Extension Points
@@ -227,7 +230,6 @@ Winston logger ([utils/logger.mjs](src/utils/logger.mjs)):
 - **Azure Blob Storage upload is disabled** - code exists but commented out in upload handlers
 - **OpenAI integration** - model set to `gpt-5-mini` in recent update (check [routes/openai.mjs](src/routes/openai.mjs))
 - **No pagination** - all list endpoints return full results
-- **No test coverage** - no test files exist in project
 - **Temporary file cleanup** - files in `saved/` and `temp/` are deleted after processing
 - **CORS** - configured for `http://localhost:8080` only
 - **Graceful shutdown** - SIGINT handler registered in [app.mjs:86-89](src/app.mjs#L86-L89)

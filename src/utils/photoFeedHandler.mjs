@@ -1,59 +1,20 @@
-// import fetch from "node-fetch";
+import { destinations, sendWebmention } from "./bridgy.mjs";
 import log from "./logger.mjs";
 
-// Bridgy exposes one publish endpoint per silo. The keys are recorded per-item so a
-// partial syndication (one silo accepted, another rejected) stays visible.
-const targets = {
-    mastodon: "https://brid.gy/publish/mastodon",
-    bluesky: "https://brid.gy/publish/bluesky",
-};
-
-/** @returns {Record<string, boolean>} every target marked unsent */
-function noTargetsSent() {
-    return Object.fromEntries(Object.keys(targets).map((name) => [name, false]));
-}
-
-/**
- * Sends a webmention to Bridgy for syndication
- * @param {string} sourceUrl - The URL of the source content
- * @returns {Promise<Record<string, boolean>>} - Per-target acceptance, keyed by silo
- */
-async function sendWebmention(sourceUrl) {
+async function sendPhotoWebmentions(url) {
     const results = await Promise.all(
-        Object.entries(targets).map(async ([name, target]) => {
-            const params = new URLSearchParams();
-            params.append("source", sourceUrl);
-            params.append("target", target);
-
-            try {
-                const response = await fetch("https://brid.gy/publish/webmention", {
-                    method: "POST",
-                    body: params,
-                    headers: {
-                        "Content-Type": "application/x-www-form-urlencoded",
-                    },
-                });
-
-                // Bridgy answers 201 for a fresh syndication and 200 when the post was
-                // already published, so both mean there is nothing left to do.
-                if (response.ok) {
-                    log.info(`Successfully sent webmention for ${sourceUrl} to ${target}`);
-                    return [name, true];
-                }
-
-                // Bridgy explains the rejection in the body, not the status line.
-                const body = await response.text().catch(() => "<unreadable body>");
-                log.warn(
-                    `Failed to send webmention for ${sourceUrl} to ${target}: ${response.status} ${body}`,
-                );
-                return [name, false];
-            } catch (error) {
-                log.error(`Error sending webmention for ${sourceUrl} to ${target}:`, error);
-                return [name, false];
-            }
+        destinations.map(async (destination) => {
+            const { ok, status, error } = await sendWebmention(url, destination);
+            log.log(ok ? "info" : "warn", "Photo Webmention", {
+                url,
+                destination,
+                ok,
+                status,
+                error,
+            });
+            return [destination, ok];
         }),
     );
-
     return Object.fromEntries(results);
 }
 
@@ -81,7 +42,6 @@ export async function processPhotoFeed(container) {
                     type: "photo",
                     source: "chrismcleod.photos",
                     url: item.url,
-                    webmentionSent: noTargetsSent(),
                 };
 
                 // Check if item already exists
@@ -94,8 +54,7 @@ export async function processPhotoFeed(container) {
 
                 if (resources.length === 0) {
                     // Send webmention before saving to database
-                    const webmentionSent = await sendWebmention(item.url);
-                    crosspostData.webmentionSent = webmentionSent;
+                    crosspostData.webmentionSent = await sendPhotoWebmentions(item.url);
 
                     await container.items.create(crosspostData);
                     log.info(`Created new crosspost entry for photo ${item.id}`);

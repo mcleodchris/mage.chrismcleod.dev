@@ -1,6 +1,6 @@
 import dotenv from "dotenv";
 
-const config = dotenv.config();
+dotenv.config();
 
 import cors from "cors";
 import express from "express";
@@ -10,6 +10,7 @@ import authcheckRouter from "./routes/authcheck.mjs";
 import hobbyRouter from "./routes/hobby.mjs";
 import imagesRouter from "./routes/images.mjs";
 import micropubRouter from "./routes/micropub.mjs";
+import notesRouter from "./routes/notes.mjs";
 import openaiRouter from "./routes/openai.mjs";
 import openapiRouter from "./routes/openapi.mjs";
 import photosRouter from "./routes/photos.mjs";
@@ -36,7 +37,7 @@ app.use(
 
 // Middleware to log requests
 app.use((req, _, next) => {
-    log.info(`${req.method} ${req.url}`);
+    log.info(`${req.method} ${req.path}`);
     next();
 });
 
@@ -68,6 +69,7 @@ app.use(authenticate);
 
 // Routes
 app.use("/micropub", micropubRouter);
+app.use("/notes", notesRouter);
 app.use("/images", imagesRouter);
 app.use("/hobby", hobbyRouter);
 app.use("/publish", publishRouter);
@@ -77,7 +79,12 @@ app.use("/openai", openaiRouter);
 // bodies are swallowed by express's default handler and never reach Winston.
 app.use((err, req, res, _next) => {
     const status = err.status ?? err.statusCode ?? 500;
-    log.error(`Unhandled error on ${req.method} ${req.url} -> ${status} ${describeError(err)}`);
+    // Body parser errors can include the original request, including secrets.
+    if (err.type === "entity.parse.failed") {
+        log.warn("Malformed JSON request", { method: req.method, path: req.path });
+        return res.status(400).json({ error: "Invalid JSON" });
+    }
+    log.error(`Unhandled error on ${req.method} ${req.path} -> ${status} ${describeError(err)}`);
     if (res.headersSent) return;
     res.status(status).json({
         error: status === 400 ? (err.message ?? "Bad request") : "Internal server error",
@@ -92,13 +99,6 @@ const PORT = process.env.PORT || 3000;
  * @param {number} PORT - The port number to listen on.
  */
 app.listen(PORT, () => {
-    // log the environment variables from config.parsed at debug level as KEY = value
-    if (process.env.NODE_ENV !== "production") {
-        Object.keys(config.parsed).forEach((key) => {
-            log.debug(`${key} = ${config.parsed[key]}`);
-        });
-    }
-
     log.info(`Server is running on port ${PORT}`);
 });
 
