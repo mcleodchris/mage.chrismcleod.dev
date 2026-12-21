@@ -89,9 +89,21 @@ function deliveryId(url, destination) {
     return `note-${permalinkMinute(url)}-${destination}`;
 }
 
-// A failed delivery can outlive the feed window. Completed records only matter
-// when their URL appears again, including after an edit.
-async function planDeliveries(container, baseline, notes) {
+function waitingDelivery({ url, datePublished }, destination) {
+    return {
+        id: deliveryId(url, destination),
+        ...common,
+        type: "note",
+        url,
+        datePublished,
+        destination,
+        state: "waiting",
+        retryAt: 0,
+        attempts: 0,
+    };
+}
+
+async function planDeliveries(container, key, baseline, notes) {
     const cutoff = Date.parse(baseline.initializedAt);
     const firstMinute = new Date(cutoff).toISOString().replace(/\D/g, "").slice(0, 12);
     const historical = new Set(baseline.urls);
@@ -107,20 +119,10 @@ async function planDeliveries(container, baseline, notes) {
     };
     const fresh = notes.filter(eligible);
     const jobs = new Map();
-    for (const { url, datePublished } of fresh) {
+    for (const note of fresh) {
         for (const destination of destinations) {
-            const id = deliveryId(url, destination);
-            jobs.set(id, {
-                id,
-                ...common,
-                type: "note",
-                url,
-                datePublished,
-                destination,
-                state: "waiting",
-                retryAt: 0,
-                attempts: 0,
-            });
+            const job = waitingDelivery(note, destination);
+            jobs.set(job.id, job);
         }
     }
     const { resources } = await container.items
@@ -145,10 +147,21 @@ async function planDeliveries(container, baseline, notes) {
         ) {
             throw new NoteFeedError(500, "Invalid note delivery record");
         }
-        if (record.state === "sent" || !eligible(record)) jobs.delete(record.id);
-        else jobs.set(record.id, record);
+        jobs.set(record.id, record);
     }
-    return [...jobs.values()];
+
+    // An interrupted enqueue can leave just one waiting record after feed rotation.
+    // The query omits sent deliveries outside the feed, so check before recreating one.
+    for (const record of resources) {
+        if (record.state !== "waiting" || !eligible(record)) continue;
+        for (const destination of destinations) {
+            const job = waitingDelivery(record, destination);
+            if (jobs.has(job.id)) continue;
+            const { resource } = await container.item(job.id, job[key]).read();
+            if (!resource) jobs.set(job.id, job);
+        }
+    }
+    return [...jobs.values()].filter((job) => job.state !== "sent" && eligible(job));
 }
 
 async function save(container, key, record) {
@@ -332,7 +345,7 @@ export async function processNoteFeed(container, mode) {
     };
     if (mode === "initialize") return result;
 
-    const jobs = await planDeliveries(container, baseline, await fetchNotes());
+    const jobs = await planDeliveries(container, key, baseline, await fetchNotes());
     const dryRun = mode === "dry-run";
     if (!dryRun) await enqueue(container, key, jobs);
     for (const job of jobs) {

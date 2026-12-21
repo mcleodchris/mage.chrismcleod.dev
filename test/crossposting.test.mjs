@@ -519,7 +519,7 @@ test("corrupt baselines and invalid stored sources cannot trigger a send", async
     assert.equal(posts.length, 0);
 });
 
-test("no Webmentions are sent if the final waiting record cannot be stored", async (t) => {
+test("an interrupted enqueue sends nothing and recovers both destinations after feed rotation", async (t) => {
     const { container, feed, run, posts } = await initialized(t);
     feed.items.push(note(2));
     const create = container.items.create;
@@ -534,9 +534,53 @@ test("no Webmentions are sent if the final waiting record cannot be stored", asy
     const queued = [...container.docs.values()].filter((doc) => doc.type === "note");
     assert.equal(queued.length, 3);
     assert.ok(queued.every((doc) => doc.state === "waiting" && doc.attempts === 0));
+
+    feed.items = [note(-1)];
+    const before = structuredClone(container.docs);
+    const preview = await run("dry-run");
+    assert.deepEqual(
+        preview.actions.find((a) => a.url === note(2).url && a.destination === "bluesky"),
+        { url: note(2).url, destination: "bluesky", outcome: "would-send" },
+    );
+    assert.deepEqual(container.docs, before);
+    assert.equal(posts.length, 0);
+
+    await assert.rejects(run("publish"), /Cosmos unavailable/);
+    assert.equal(posts.length, 0);
     container.items.create = create;
     await run("publish");
-    assert.equal(posts.length, 4);
+    assert.deepEqual((await run("publish")).actions, []);
+    assert.deepEqual(
+        posts.map(({ body }) => [body.get("source"), body.get("target")]).sort(),
+        [note(1), note(2)].flatMap(({ url }) => [
+            [url, "https://brid.gy/publish/bluesky"],
+            [url, "https://brid.gy/publish/mastodon"],
+        ]),
+    );
+});
+
+test("recovering a waiting delivery outside the feed skips a destination already sent", async (t) => {
+    const { container, feed, run, posts } = await initialized(t, "url");
+    const create = container.items.create;
+    container.items.create = async (doc) => {
+        if (doc.id === "notes-destination-bluesky") throw new Error("Cosmos unavailable");
+        return create(doc);
+    };
+    await assert.rejects(run("publish"), /Cosmos unavailable/);
+    assert.equal(posts.length, 1);
+    container.items.create = create;
+    feed.items = [note(-1)];
+
+    assert.deepEqual((await run("dry-run")).actions, [
+        { url: note(1).url, destination: "bluesky", outcome: "would-send" },
+    ]);
+    assert.deepEqual((await run("publish")).actions, [
+        { url: note(1).url, destination: "bluesky", outcome: "sent", status: 201 },
+    ]);
+    assert.deepEqual(
+        posts.map(({ body }) => body.get("target")),
+        ["https://brid.gy/publish/mastodon", "https://brid.gy/publish/bluesky"],
+    );
 });
 
 test("legacy and current photo receipts are untouched, new photos retain per-target results", async (t) => {
