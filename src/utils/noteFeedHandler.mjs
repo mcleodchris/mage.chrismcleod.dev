@@ -117,6 +117,8 @@ async function planDeliveries(container, baseline, notes) {
                 url,
                 datePublished,
                 destination,
+                state: "waiting",
+                retryAt: 0,
                 attempts: 0,
             });
         }
@@ -158,66 +160,116 @@ async function save(container, key, record) {
     ).resource;
 }
 
-async function claim(container, key, job, waitUntil) {
+// Conflicts are expected when enqueueing or competing for a lease. Result
+// writes and lease releases must surface failures, so they call save directly.
+async function trySave(container, key, record) {
     try {
-        // An insert wins once. Subsequent attempts must own the version they read.
-        return await save(container, key, {
-            ...job,
-            state: waitUntil ? "waiting" : "sending",
-            retryAt: waitUntil || Date.now() + leaseMs,
-            attempts: job.attempts + (waitUntil ? 0 : 1),
-        });
+        return await save(container, key, record);
     } catch (error) {
         if (error.code === 409 || error.code === 412) return null;
         throw error;
     }
 }
 
-async function deliver(container, key, job, cooldown, dryRun) {
+// Persist the whole snapshot before any Webmention. A failed result write must
+// not strand the other destination or a later note when the feed rolls over.
+async function enqueue(container, key, jobs) {
+    for (const job of jobs) {
+        if (job._etag) continue;
+        const waiting = await trySave(container, key, job);
+        // A create conflict leaves this worker without a version it can claim.
+        if (waiting) job._etag = waiting._etag;
+    }
+}
+
+async function readDestination(container, key, destination) {
+    const initial = {
+        ...common,
+        id: `notes-destination-${destination}`,
+        type: "notes-destination",
+        url: feedUrl,
+        destination,
+        retryAt: 0,
+    };
+    const { resource } = await container.item(initial.id, initial[key]).read();
+    if (!resource) return initial;
+    if (
+        !resource._etag ||
+        resource.type !== initial.type ||
+        resource.source !== source ||
+        resource.destination !== destination ||
+        !Number.isFinite(resource.retryAt)
+    ) {
+        throw new NoteFeedError(500, "Invalid note destination record");
+    }
+    return resource;
+}
+
+async function deliver(container, key, job, dryRun) {
     const { url, destination } = job;
     const action = { url, destination };
-    const until = Math.max(job.retryAt || 0, cooldown[destination] || 0);
-    if (until > Date.now()) {
-        // Keep new, rate-limited work even if the URL rolls off the next feed.
-        if (!dryRun && !job._etag) await claim(container, key, job, until);
-        return { ...action, outcome: "deferred", retryAt: until };
-    }
+    const gate = await readDestination(container, key, destination);
+    const until = Math.max(job.retryAt, gate.retryAt);
+    if (until > Date.now()) return { ...action, outcome: "deferred", retryAt: until };
     if (dryRun) return { ...action, outcome: job.attempts ? "would-retry" : "would-send" };
 
-    const claimed = await claim(container, key, job);
-    if (!claimed) return { ...action, outcome: "busy", retryAt: Date.now() + leaseMs };
-    if (!claimed._etag || claimed.retryAt <= Date.now() + sendTimeoutMs) {
-        throw new NoteFeedError(503, "Could not confirm note delivery lease", leaseMs / 1000);
+    // All notes for a destination contend on one ETag. Even a stale read of an
+    // idle destination cannot overwrite another worker's lease or Retry-After.
+    const leaseUntil = Date.now() + leaseMs;
+    const busy = { ...action, outcome: "busy", retryAt: leaseUntil };
+    if (!job._etag) return busy;
+    const lease = await trySave(container, key, { ...gate, retryAt: leaseUntil });
+    if (!lease) return busy;
+    if (!lease._etag) {
+        throw new NoteFeedError(503, "Could not confirm destination lease", leaseMs / 1000);
     }
 
-    const { ok, alreadyPublished, status, error, retryAfter } = await sendWebmention(
-        url,
-        destination,
-        {
-            signal: AbortSignal.timeout(sendTimeoutMs),
-            redirect: "error",
-        },
-    );
-    if (ok || alreadyPublished) {
-        await save(container, key, {
-            ...claimed,
-            state: "sent",
-            status,
-            retryAt: undefined,
-            limited: false,
-            error: undefined,
+    let limited = false;
+    try {
+        const claimed = await trySave(container, key, {
+            ...job,
+            state: "sending",
+            retryAt: leaseUntil,
+            attempts: job.attempts + 1,
         });
-        return { ...action, outcome: alreadyPublished ? "already-published" : "sent", status };
-    }
-    const rejected = status >= 400 && status < 500 && status !== 408 && status !== 429;
-    const backoff = Math.min(3600, 60 * 2 ** (claimed.attempts - 1));
-    const delay = retryAfter || (rejected ? 3600 : backoff);
-    const retryAt = Date.now() + delay * 1000;
-    const limited = status === 429 || Boolean(retryAfter);
-    if (limited) cooldown[destination] = retryAt;
+        if (!claimed) return busy;
+        if (!claimed._etag || leaseUntil <= Date.now() + sendTimeoutMs) {
+            throw new NoteFeedError(503, "Could not confirm note delivery lease", leaseMs / 1000);
+        }
 
-    await save(container, key, { ...claimed, state: "failed", status, error, retryAt, limited });
-    return { ...action, outcome: "failed", status, error, retryAt };
+        const { ok, alreadyPublished, status, error, retryAfter } = await sendWebmention(
+            url,
+            destination,
+            {
+                signal: AbortSignal.timeout(sendTimeoutMs),
+                redirect: "error",
+            },
+        );
+        if (ok || alreadyPublished) {
+            await save(container, key, {
+                ...claimed,
+                state: "sent",
+                status,
+                retryAt: undefined,
+                error: undefined,
+            });
+            return { ...action, outcome: alreadyPublished ? "already-published" : "sent", status };
+        }
+        const rejected = status >= 400 && status < 500 && status !== 408 && status !== 429;
+        const backoff = Math.min(3600, 60 * 2 ** (claimed.attempts - 1));
+        const delay = retryAfter || (rejected ? 3600 : backoff);
+        const retryAt = Date.now() + delay * 1000;
+        limited = status === 429 || Boolean(retryAfter);
+        if (limited) {
+            // Replace the lease with the cooldown before writing the individual
+            // failure, so even an interrupted result write preserves the limit.
+            await save(container, key, { ...lease, retryAt });
+        }
+        await save(container, key, { ...claimed, state: "failed", status, error, retryAt });
+        return { ...action, outcome: "failed", status, error, retryAt };
+    } finally {
+        if (!limited) await save(container, key, { ...lease, retryAt: 0 });
+    }
 }
 
 async function readBaseline(container) {
@@ -281,14 +333,10 @@ export async function processNoteFeed(container, mode) {
     if (mode === "initialize") return result;
 
     const jobs = await planDeliveries(container, baseline, await fetchNotes());
-    const cooldown = {};
+    const dryRun = mode === "dry-run";
+    if (!dryRun) await enqueue(container, key, jobs);
     for (const job of jobs) {
-        if (job.limited) {
-            cooldown[job.destination] = Math.max(cooldown[job.destination] || 0, job.retryAt);
-        }
-    }
-    for (const job of jobs) {
-        const action = await deliver(container, key, job, cooldown, mode === "dry-run");
+        const action = await deliver(container, key, job, dryRun);
         log.log(action.retryAt ? "warn" : "info", "Note Webmention", { mode, ...action });
         result.actions.push(action);
     }

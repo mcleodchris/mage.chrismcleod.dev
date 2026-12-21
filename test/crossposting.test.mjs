@@ -259,6 +259,86 @@ test("429 and Retry-After pause just that destination across notes and deliverie
     assert.ok(retried.actions.every((a) => a.destination === "mastodon" && a.outcome === "sent"));
 });
 
+test("overlapping webhooks respect a 429 received after both calls planned their work", async (t) => {
+    const { run, posts, fake, feed, advance } = await initialized(t, "url");
+    const mastodonStarted = Promise.withResolvers();
+    const blueskyStarted = Promise.withResolvers();
+    const rateLimit = Promise.withResolvers();
+    const finishBluesky = Promise.withResolvers();
+    let mastodonCalls = 0;
+    fake.send = async (destination) => {
+        if (destination === "mastodon" && ++mastodonCalls === 1) {
+            mastodonStarted.resolve();
+            await rateLimit.promise;
+            return new Response(null, { status: 429, headers: { "Retry-After": "180" } });
+        }
+        if (destination === "bluesky") {
+            blueskyStarted.resolve();
+            await finishBluesky.promise;
+        }
+        return new Response(null, { status: 201 });
+    };
+
+    const first = run("publish");
+    await mastodonStarted.promise;
+    feed.items.push(note(2));
+    const second = run("publish");
+    await blueskyStarted.promise;
+    rateLimit.resolve();
+    await first;
+    finishBluesky.resolve();
+    const result = await second;
+    assert.equal(mastodonCalls, 1);
+    assert.equal(posts.length, 3);
+    assert.deepEqual(
+        result.actions.find((a) => a.url === note(2).url && a.destination === "mastodon"),
+        {
+            url: note(2).url,
+            destination: "mastodon",
+            outcome: "deferred",
+            retryAt: Date.now() + 3 * minute,
+        },
+    );
+    advance(3 * minute - 1);
+    await run("publish");
+    assert.equal(mastodonCalls, 1);
+    advance(1);
+    await run("publish");
+    assert.equal(mastodonCalls, 3);
+    assert.equal(posts.length, 5);
+});
+
+test("a stale destination read cannot replace a newer cooldown", async (t) => {
+    const { container, run, feed, fake, advance, posts } = await initialized(t);
+    await run("publish");
+    const id = "notes-destination-mastodon";
+    const idle = structuredClone(container.docs.get(id));
+    feed.items.push(note(2));
+    fake.send = (destination) =>
+        destination === "mastodon"
+            ? new Response(null, { status: 429, headers: { "Retry-After": "180" } })
+            : new Response(null, { status: 201 });
+    await run("publish");
+    const limited = structuredClone(container.docs.get(id));
+    assert.equal(limited.retryAt, Date.now() + 3 * minute);
+
+    advance(minute);
+    feed.items.push(note(3));
+    const item = container.item;
+    container.item = (docId, partition) => {
+        const ref = item(docId, partition);
+        if (docId === id) ref.read = async () => ({ resource: idle });
+        return ref;
+    };
+    const result = await run("publish");
+    assert.equal(
+        result.actions.find((a) => a.url === note(3).url && a.destination === "mastodon").outcome,
+        "busy",
+    );
+    assert.deepEqual(container.docs.get(id), limited);
+    assert.equal(posts.filter((p) => p.body.get("target").endsWith("/mastodon")).length, 2);
+});
+
 test("timeout and client errors stay pending; a crashed worker's lease can expire", async (t) => {
     const { run, posts, fake, container, advance } = await initialized(t);
     fake.send = (dest) => {
@@ -268,9 +348,12 @@ test("timeout and client errors stay pending; a crashed worker's lease can expir
     const { actions } = await run("publish");
     assert.equal(actions[0].error, "timeout");
     assert.equal(actions[1].retryAt, Date.now() + 60 * minute);
-    const interrupted = [...container.docs.values()].find((d) => d.destination === "mastodon");
+    const interrupted = [...container.docs.values()].find(
+        (d) => d.type === "note" && d.destination === "mastodon",
+    );
     interrupted.state = "sending";
     interrupted.retryAt = Date.now() + 90_000;
+    container.docs.get("notes-destination-mastodon").retryAt = interrupted.retryAt;
     advance(minute);
     await run("publish");
     assert.equal(posts.length, 2);
@@ -282,48 +365,66 @@ test("timeout and client errors stay pending; a crashed worker's lease can expir
     assert.equal(container.docs.get(interrupted.id).state, "sent");
 });
 
-test("a lost Cosmos write is recovered only with confirmation of the original post", async (t) => {
-    const { container, posts, fake, run, advance, logs } = await initialized(t, "partitionKey");
+test("a lost result write leaves both destinations recoverable after feed rotation", async (t) => {
+    const { container, posts, fake, feed, run, advance, logs } = await initialized(
+        t,
+        "partitionKey",
+    );
     const item = container.item;
-    container.item = (...args) => ({
-        ...item(...args),
-        async replace() {
-            throw new Error("write lost");
-        },
-    });
+    container.item = (...args) => {
+        const ref = item(...args);
+        return {
+            ...ref,
+            async replace(doc, options) {
+                if (doc.state === "sent") throw new Error("write lost");
+                return ref.replace(doc, options);
+            },
+        };
+    };
     await assert.rejects(run("publish"), /write lost/);
     assert.equal(posts.length, 1);
     container.item = item;
-    fake.send = (destination) =>
-        Response.json(
+    feed.items = [note(-1)];
+    fake.send = (destination) => {
+        if (destination === "bluesky") return new Response(null, { status: 201 });
+        return Response.json(
             {
                 error: "You've already published that page",
-                original:
-                    destination === "mastodon"
-                        ? { url: "https://example.org/private-post" }
-                        : undefined,
+                original: { url: "https://example.org/private-post" },
             },
             { status: 400 },
         );
+    };
     const pending = await run("publish");
     assert.deepEqual(
         pending.actions.map((a) => a.outcome),
-        ["deferred", "failed"],
+        ["deferred", "sent"],
     );
+    assert.equal(posts[1].body.get("source"), note(1).url);
+    assert.equal(posts[1].body.get("target"), "https://brid.gy/publish/bluesky");
     advance(90_000);
     const retried = await run("publish");
     assert.deepEqual(
         retried.actions.map((a) => a.outcome),
-        ["already-published", "deferred"],
+        ["already-published"],
     );
     assert.equal(posts[0].body.toString(), posts[2].body.toString());
-    assert.deepEqual(
-        (await run("publish")).actions.map((a) => a.destination),
-        ["bluesky"],
-    );
+    assert.deepEqual((await run("publish")).actions, []);
+    assert.equal(posts.length, 3);
     assert.doesNotMatch(
         logs.join("") + JSON.stringify([...container.docs.values()]),
         /private-post/,
+    );
+});
+
+test("a duplicate message without the original post is still a failure", async (t) => {
+    const { fake, run } = await initialized(t);
+    fake.send = () =>
+        Response.json({ error: "You've already published that page" }, { status: 400 });
+    const result = await run("publish");
+    assert.deepEqual(
+        result.actions.map((a) => a.outcome),
+        ["failed", "failed"],
     );
 });
 
@@ -398,7 +499,7 @@ test("feed network failures and HTTP errors fail closed and honor HTTP-date Retr
     assert.equal(posts.length, 0);
 });
 
-test("storage failures, corrupt baselines and invalid stored sources cannot trigger a send", async (t) => {
+test("corrupt baselines and invalid stored sources cannot trigger a send", async (t) => {
     const { run, posts, container } = await initialized(t);
     const baseline = container.docs.get("notes-baseline");
     container.docs.set(baseline.id, { ...baseline, initializedAt: "invalid" });
@@ -415,12 +516,27 @@ test("storage failures, corrupt baselines and invalid stored sources cannot trig
     };
     await container.items.create(blocked);
     await assert.rejects(run("publish"), { status: 500 });
-    container.docs.delete(blocked.id);
-    container.items.create = async () => {
-        throw new Error("Cosmos unavailable");
+    assert.equal(posts.length, 0);
+});
+
+test("no Webmentions are sent if the final waiting record cannot be stored", async (t) => {
+    const { container, feed, run, posts } = await initialized(t);
+    feed.items.push(note(2));
+    const create = container.items.create;
+    container.items.create = async (doc) => {
+        if (doc.url === note(2).url && doc.destination === "bluesky") {
+            throw new Error("Cosmos unavailable");
+        }
+        return create(doc);
     };
     await assert.rejects(run("publish"), /Cosmos unavailable/);
     assert.equal(posts.length, 0);
+    const queued = [...container.docs.values()].filter((doc) => doc.type === "note");
+    assert.equal(queued.length, 3);
+    assert.ok(queued.every((doc) => doc.state === "waiting" && doc.attempts === 0));
+    container.items.create = create;
+    await run("publish");
+    assert.equal(posts.length, 4);
 });
 
 test("legacy and current photo receipts are untouched, new photos retain per-target results", async (t) => {
