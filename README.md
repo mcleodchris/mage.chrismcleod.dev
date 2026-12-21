@@ -74,14 +74,14 @@ Mage reads [the notes JSON Feed](https://chrismcleod.dev/follow/notes/feed.json)
 
 ### Safe first run
 
-Keep the website webhook disabled and avoid publishing new notes during these steps. Deploy Mage first. Set `MAGE_BASE_URL` locally to the trusted HTTPS origin of that deployment, without a trailing slash. Load its `SHARED_SECRET` securely into the shell environment. Keep shell tracing off.
+Keep the website webhook disabled and avoid publishing new notes during these steps. Deploy Mage first. From a machine with access to Mage, load the existing `MAGE_API_TOKEN` (Mage's `SHARED_SECRET`) securely into your shell environment. Keep shell tracing off. The helper uses the same origin as the website's sync scripts.
 
 ```bash
 mage_notes_webhook() {
   curl --fail-with-body --silent --show-error \
-    -H "Authorization: Bearer ${SHARED_SECRET:?}" \
+    -H "Authorization: Bearer ${MAGE_API_TOKEN:?}" \
     -H 'Content-Type: application/json' \
-    --data "{\"mode\":\"$1\"}" "${MAGE_BASE_URL:?}/notes/webhook"
+    --data "{\"mode\":\"$1\"}" https://mage.chrismcleod.dev/notes/webhook
 }
 ```
 
@@ -92,19 +92,19 @@ mage_notes_webhook() {
 
 ### Website GitHub Actions integration
 
-In the website repository, set the Actions variable `MAGE_BASE_URL` to the trusted Mage HTTPS origin and the Actions secret `MAGE_SHARED_SECRET` to the matching token. Run this step only after a successful production deployment, once the public feed and note URLs are live. Keep the secret away from preview builds and untrusted pull requests.
+In the website's `.github/workflows/deploy-to-bunny.yml`, add this step after `Deploy to BunnyCDN` and its cache purge, once the public feed and note URLs are live. The deployment job already connects to Tailscale. Reuse the `MAGE_API_TOKEN` secret from `Sync data` and `Sync images` by passing it to this step too. Keep it out of the pull request workflow.
 
 ```yaml
 - name: Cross-post new notes via Mage
+  if: github.ref == 'refs/heads/develop'
   env:
-    MAGE_BASE_URL: ${{ vars.MAGE_BASE_URL }}
-    MAGE_SHARED_SECRET: ${{ secrets.MAGE_SHARED_SECRET }}
+    MAGE_API_TOKEN: ${{ secrets.MAGE_API_TOKEN }}
   run: |
     curl --fail-with-body --silent --show-error \
       --connect-timeout 10 --max-time 180 --retry 3 --retry-max-time 600 \
-      -H "Authorization: Bearer ${MAGE_SHARED_SECRET:?}" \
+      -H "Authorization: Bearer ${MAGE_API_TOKEN:?}" \
       -H 'Content-Type: application/json' \
-      --data '{"mode":"publish"}' "${MAGE_BASE_URL:?}/notes/webhook"
+      --data '{"mode":"publish"}' https://mage.chrismcleod.dev/notes/webhook
 ```
 
 ### Delivery and retries
