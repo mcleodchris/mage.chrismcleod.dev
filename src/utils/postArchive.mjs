@@ -1,0 +1,81 @@
+import { DomUtils, parseDocument } from "htmlparser2";
+import { validDate } from "./validDate.mjs";
+
+export const siteOrigin = "https://chrismcleod.dev";
+
+const hasClass = (name) => (node) => node.attribs.class?.split(/\s+/).includes(name);
+
+// The previous design has no JSON archive. The JSON feed only covers the latest
+// 24 posts, but the paginated h-entry lists go all the way back to 2002.
+async function readArchivePages(options) {
+    const posts = [];
+    for (let page = 0; page < 100; page++) {
+        const response = await fetch(`${siteOrigin}/blog/page-${page}/`, options);
+        if (!response.ok) throw new Error("Could not read blog page");
+        const document = parseDocument(await response.text());
+        for (const entry of DomUtils.findAll(hasClass("h-entry"), document)) {
+            const name = DomUtils.findOne(hasClass("p-name"), entry);
+            const link = DomUtils.findOne(hasClass("u-url"), entry);
+            const date = DomUtils.findOne(hasClass("dt-published"), entry);
+            if (name && link && date) {
+                posts.push({
+                    title: DomUtils.textContent(name),
+                    url: link.attribs.href,
+                    date: date.attribs.datetime,
+                });
+            }
+        }
+        // Only fetch numbered pages on our own origin, never an arbitrary next URL.
+        if (!DomUtils.existsOne((node) => node.attribs.rel === "next", document)) return posts;
+    }
+    throw new Error("Too many archive pages");
+}
+
+async function fetchPosts() {
+    const options = { signal: AbortSignal.timeout(10_000), redirect: "error" };
+    const response = await fetch(`${siteOrigin}/archive/posts.json`, options);
+    let posts;
+    if (response.status === 404) {
+        await response.body?.cancel();
+        posts = await readArchivePages(options);
+    } else {
+        if (!response.ok) throw new Error("Could not read post archive");
+        posts = (await response.json()).posts;
+    }
+
+    const links = [];
+    for (const item of posts) {
+        const { title, date, url } = item ?? {};
+        if (typeof title !== "string" || !title.trim() || !validDate(date)) continue;
+        if (typeof url !== "string" || !URL.canParse(url, siteOrigin)) continue;
+        const link = new URL(url, siteOrigin);
+        if (
+            link.origin === siteOrigin &&
+            !link.username &&
+            !link.password &&
+            !link.search &&
+            !link.hash &&
+            /^\/blog\/[^/]+\/$/.test(link.pathname)
+        ) {
+            links.push({ title: title.trim(), date, url: link.href });
+        }
+    }
+    if (!links.length) throw new Error("No valid archive posts");
+    return links;
+}
+
+/** Share even in-flight requests. Failed reads can be retried immediately. */
+export function createPostArchive() {
+    let pending;
+    let expires;
+    return () => {
+        if (!pending || Date.now() >= expires) {
+            expires = Date.now() + 5 * 60_000;
+            pending = fetchPosts().catch((error) => {
+                pending = undefined;
+                throw error;
+            });
+        }
+        return pending;
+    };
+}

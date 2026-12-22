@@ -3,17 +3,12 @@ import express from "express";
 import OpenAI from "openai";
 import { findImageByUrl } from "../utils/imageList.mjs";
 import log, { describeError } from "../utils/logger.mjs";
-import { imagePrompts } from "../utils/prompts.mjs";
+import { imagePrompts, postPrompts } from "../utils/prompts.mjs";
 
 const FETCH_TIMEOUT_MS = 10_000;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5MB
 
 const router = express.Router();
-
-router.use((req, _, next) => {
-    req.container = req.database.container(process.env.COSMOS_CONTAINER || "images");
-    next();
-});
 
 /**
  * Builds the OpenAI client on first use and caches it.
@@ -96,6 +91,104 @@ function detailOf(detail) {
     return ` ${JSON.stringify(detail)}`;
 }
 
+// Keep the introduction and conclusion of long posts without sending an
+// unbounded amount of text to the model.
+function descriptionExcerpt(content) {
+    const limit = 32_000;
+    const ending = 8_000;
+    const separator = "\n…\n";
+    if (content.length <= limit) return content;
+    const opening = content.slice(0, limit - ending - separator.length);
+    return (opening + separator + content.slice(-ending)).toWellFormed();
+}
+
+/**
+ * @openapi
+ * /openai/generate-post-description:
+ *   post:
+ *     summary: Suggest a plain-text meta description for an unpublished post
+ *     tags: [OpenAI]
+ *     security:
+ *       - bearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [content]
+ *             properties:
+ *               title: { type: string }
+ *               content: { type: string, description: Markdown body }
+ *     responses:
+ *       200:
+ *         description: Suggested description for review
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               required: [description, traceId]
+ *               properties:
+ *                 description: { type: string }
+ *                 traceId: { type: string }
+ *       400:
+ *         description: Invalid title or missing post content
+ *       401:
+ *         description: Missing or invalid Bearer token
+ *       413:
+ *         description: Request exceeds 2 MiB
+ *       502:
+ *         description: Could not generate a description
+ *       503:
+ *         description: OpenAI is not configured
+ */
+router.post("/generate-post-description", express.json({ limit: "2mb" }), async (req, res) => {
+    const traceId = randomUUID().slice(0, 8);
+    res.set("Cache-Control", "no-store");
+    const fail = (status, error) => {
+        log.warn(`[post-description ${traceId}] ${status} ${error}`);
+        return res.status(status).json({ error, traceId });
+    };
+    const { title = "", content } = req.body ?? {};
+    if (typeof title !== "string" || typeof content !== "string" || !content.trim()) {
+        return fail(400, "Provide a text title and a non-empty Markdown body");
+    }
+    if (!process.env.OPENAI_API_KEY) return fail(503, "OpenAI is not configured");
+
+    try {
+        // The SDK's debug logs and upstream errors can include private draft text.
+        const client = getOpenAIClient().withOptions({
+            logLevel: "off",
+            timeout: 25_000,
+            maxRetries: 0,
+        });
+        const response = await client.responses.create({
+            model: MODEL,
+            instructions: postPrompts.description,
+            input: JSON.stringify({
+                title: title.trim().slice(0, 512).toWellFormed(),
+                content: descriptionExcerpt(content.trim()),
+            }),
+            store: false,
+            max_output_tokens: 512,
+        });
+        const description = response.output_text?.trim().replace(/\s+/g, " ");
+        if (
+            !description ||
+            description.length > 320 ||
+            (response.status && response.status !== "completed") ||
+            response.error ||
+            collectRefusals(response).length
+        ) {
+            return fail(502, "No usable post description was generated");
+        }
+        log.info(`[post-description ${traceId}] generated`);
+        return res.json({ description, traceId });
+    } catch {
+        return fail(502, "Could not generate a post description");
+    }
+});
+
 /**
  * @openapi
  * /openai/generate-alt-text:
@@ -158,7 +251,7 @@ function detailOf(detail) {
  *                   type: string
  *                   example: "a1b2c3d4"
  */
-router.post("/generate-alt-text", async (req, res) => {
+router.post("/generate-alt-text", express.json(), async (req, res) => {
     // Surfaced in the response so a failure reported from a phone can be tied
     // back to a log line without access to the browser console.
     const traceId = randomUUID().slice(0, 8);
@@ -193,7 +286,8 @@ router.post("/generate-alt-text", async (req, res) => {
     // Prefer a stored derivative over the (potentially huge) original.
     let fetchUrl = imageUrl;
     try {
-        const record = await findImageByUrl(req.container, imageUrl);
+        const container = req.database.container(process.env.COSMOS_CONTAINER || "images");
+        const record = await findImageByUrl(container, imageUrl);
         if (!record) {
             log.warn(
                 `[alt-text ${traceId}] no image record found, falling back to the supplied URL${detailOf({ imageUrl })}`,

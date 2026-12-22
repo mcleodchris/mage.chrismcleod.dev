@@ -1,7 +1,7 @@
 
 # Mage
 
-Mage handles image uploads, Micropub posts and Bridgy cross-posting for photos and notes. It uses Azure Cosmos DB and Bunny Storage.
+Mage handles image uploads, blog and photo publishing, Micropub posts and Bridgy cross-posting for photos and notes. It uses Azure Cosmos DB and Bunny Storage.
 
 
 ## Project Structure
@@ -46,6 +46,8 @@ Send `Authorization: Bearer <SHARED_SECRET>` to protected routes. The photo webh
 - `POST /micropub/media` — Upload image (multipart/form-data, Bearer token required)
 - `GET /images/list` — List all image metadata
 - `GET /images/image/:index` — Get image metadata by index
+- [`GET /posts` and `POST /publish`](#blog-posts) — Find existing blog posts and create a published post
+- [`POST /openai/generate-post-description`](#description-suggestions) — Suggest a blog post description
 - `POST /photos/webhook` — Netlify webhook for photo feed updates
 - [`POST /notes/webhook`](#cross-posting-notes) — Initialize, preview or cross-post notes with Bridgy (Bearer required)
 - [`GET /notes/syndication`](#syndication-links) — List confirmed Mastodon and Bluesky copies of notes (Bearer required)
@@ -62,6 +64,43 @@ curl -X POST \
 ```
 
 Replace `<your_token>` with your Bearer token, and `image.jpg` with your image file path.
+
+## Blog posts
+
+All blog endpoints require a Bearer token. Controlplane saves drafts in the browser. Requesting a description sends the title and Markdown to Mage for summarisation. Only an explicit publish writes the post to GitHub.
+
+For publishing, configure `GITHUB_OWNER` and a `GITHUB_TOKEN` with permission to create files in the blog repository. Set `BLOG_REPO=next.chrismcleod.dev` or leave it unset to use the existing `MICROPUB_REPO`. Photo posts continue to use `GITHUB_REPO`. The blog branch defaults to `develop` and the directory to `src/posts`. Override those with `BLOG_BRANCH` and `BLOG_CONTENT_PATH` if needed. Set both `GITHUB_NAME` and `GITHUB_EMAIL` to specify the committer.
+
+`GET /posts` returns a `posts` array with the `title`, canonical `url` and ISO `date` of every published post. Mage caches the [public archive](https://chrismcleod.dev/archive/posts.json) for five minutes. On the previous site design, a 404 triggers a read of the paginated archive. Search terms stay in Controlplane. If the archive cannot be loaded, the endpoint returns 502 and publishing remains available.
+
+`POST /publish` accepts up to 2 MiB of JSON. A blog post requires a title and Markdown body.
+
+```json
+{
+  "type": "blog",
+  "data": {
+    "frontmatter": {
+      "title": "Reading on the train",
+      "date": "2026-12-22T14:30:00.000Z",
+      "tags": ["reading", "travel"],
+      "description": "A few books for a long journey."
+    },
+    "content": "## December\n\nMy reading list…"
+  }
+}
+```
+
+Mage generates a UUID and current timestamp if omitted. The optional `date` is publication metadata. Even with a future date, the commit is immediate. Mage uses the site's slug rules for tags and the dated filename, then creates the Markdown file with YAML front matter. The site deployment generates the preview image and AT Protocol metadata.
+
+A 201 response includes the future post `url`. The site build may still be running. A draft flag or malformed post returns 400. Mage checks for an existing URL when the archive is available and never supplies a file SHA to overwrite content. A conflict returns 409. After a timeout, check the branch before retrying because the public archive can lag behind GitHub.
+
+### Description suggestions
+
+`POST /openai/generate-post-description` accepts a JSON object with a non-empty Markdown `content` string and an optional `title` string, which may be blank. The request limit is 2 MiB. Mage returns a single-line `description` for review and a `traceId` for troubleshooting.
+
+Mage sends up to 512 characters of the title and 32,000 characters of Markdown to the configured OpenAI Responses endpoint. For longer posts it uses the opening and ending. It requests a British English summary of around 140–160 characters with `store: false`. Mage leaves draft text and model output out of its logs. This endpoint does not publish or save a post.
+
+The endpoint shares `OPENAI_API_KEY`, `OPENAI_MODEL` and `OPENAI_BASE_URL` with image alt text generation. The model defaults to `gpt-5.4-mini`. Without an API key, generation returns 503 and manual descriptions remain available.
 
 ## Cross-posting notes
 
