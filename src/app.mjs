@@ -14,7 +14,7 @@ import notesRouter from "./routes/notes.mjs";
 import openaiRouter from "./routes/openai.mjs";
 import openapiRouter from "./routes/openapi.mjs";
 import photosRouter from "./routes/photos.mjs";
-import publishRouter from "./routes/publish.mjs";
+import createPublishRouter from "./routes/publish.mjs";
 import { createBunnyStorageConfig } from "./utils/bunnyStorage.mjs";
 import { createDatabaseConnection } from "./utils/cosmosDb.mjs";
 import log, { describeError } from "./utils/logger.mjs";
@@ -58,22 +58,25 @@ app.use((req, _, next) => {
     );
     next();
 });
-app.use(express.json());
+const json = express.json();
 
 app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 app.use("/", openapiRouter);
-app.use("/photos", photosRouter);
-app.use("/authcheck", authcheckRouter);
+app.use("/photos", json, photosRouter);
+app.use("/authcheck", json, authcheckRouter);
 
 app.use(authenticate);
+
+// Routes accepting full posts set their own JSON body limits after authentication.
+app.use(createPublishRouter());
+app.use("/openai", openaiRouter);
+app.use(json);
 
 // Routes
 app.use("/micropub", micropubRouter);
 app.use("/notes", notesRouter);
 app.use("/images", imagesRouter);
 app.use("/hobby", hobbyRouter);
-app.use("/publish", publishRouter);
-app.use("/openai", openaiRouter);
 
 // Last-resort handler: without this, thrown route errors and malformed JSON
 // bodies are swallowed by express's default handler and never reach Winston.
@@ -83,6 +86,9 @@ app.use((err, req, res, _next) => {
     if (err.type === "entity.parse.failed") {
         log.warn("Malformed JSON request", { method: req.method, path: req.path });
         return res.status(400).json({ error: "Invalid JSON" });
+    }
+    if (err.type === "entity.too.large") {
+        return res.status(413).json({ error: "Request body is too large" });
     }
     log.error(`Unhandled error on ${req.method} ${req.path} -> ${status} ${describeError(err)}`);
     if (res.headersSent) return;
