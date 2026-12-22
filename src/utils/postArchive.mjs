@@ -64,18 +64,50 @@ async function fetchPosts() {
     return links;
 }
 
-/** Share even in-flight requests. Failed reads can be retried immediately. */
+/** Keep confirmed public links separate from writes waiting for a site build. */
 export function createPostArchive() {
     let pending;
     let expires;
-    return () => {
+    let published = new Set();
+    const reservations = new Map();
+
+    function index(posts) {
+        published = new Set();
+        for (const { url } of posts) {
+            published.add(url);
+            if (reservations.get(url) === "committed") reservations.delete(url);
+        }
+        return posts;
+    }
+
+    function list() {
         if (!pending || Date.now() >= expires) {
             expires = Date.now() + 5 * 60_000;
-            pending = fetchPosts().catch((error) => {
-                pending = undefined;
-                throw error;
-            });
+            pending = fetchPosts()
+                .then(index)
+                .catch((error) => {
+                    pending = undefined;
+                    throw error;
+                });
         }
         return pending;
+    }
+
+    return {
+        list,
+        async reserve(url) {
+            // During an outage, check the last successful index and allow new URLs.
+            await list().catch(() => null);
+            // Keep the check and reservation synchronous across concurrent requests.
+            if (published.has(url) || reservations.has(url)) return false;
+            reservations.set(url, "pending");
+            return true;
+        },
+        committed(url) {
+            reservations.set(url, "committed");
+        },
+        release(url) {
+            reservations.delete(url);
+        },
     };
 }

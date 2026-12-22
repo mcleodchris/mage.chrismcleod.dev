@@ -93,11 +93,11 @@ export default function createPublishRouter(
     github = new Octokit({ auth: process.env.GITHUB_TOKEN }),
 ) {
     const router = express.Router();
-    const posts = createPostArchive();
+    const archive = createPostArchive();
 
     router.get("/posts", async (_req, res) => {
         try {
-            return res.json({ posts: await posts() });
+            return res.json({ posts: await archive.list() });
         } catch {
             return res.status(502).json({ error: "The blog archive is unavailable" });
         }
@@ -138,15 +138,11 @@ export default function createPublishRouter(
                 .status(503)
                 .json({ error: "GitHub publishing is not configured for this site" });
         }
-        if (blog) {
-            // A post from another date has a different filename but the same permalink.
-            // An archive outage should not prevent a create-only GitHub commit.
-            const archive = await posts().catch(() => []);
-            if (archive.some((item) => item.url === post.url)) {
-                return res
-                    .status(409)
-                    .json({ error: "This post URL is already in use. Choose a different title." });
-            }
+        // The filename includes the date, but the site URL depends only on the title.
+        if (blog && !(await archive.reserve(post.url))) {
+            return res
+                .status(409)
+                .json({ error: "This post URL is already in use. Choose a different title." });
         }
 
         const directory =
@@ -162,8 +158,8 @@ export default function createPublishRouter(
                 message: `Create new ${type} content`,
                 content: Buffer.from(post.markdown).toString("base64"),
             });
-            return res.status(201).json({ message: "Content created successfully", url: post.url });
         } catch (error) {
+            if (blog) archive.release(post.url);
             // Octokit errors can include the request body and authentication details.
             log.error("GitHub post creation failed", { status: error.status });
             if (error.status === 409 || (error.status === 422 && /sha/i.test(error.message))) {
@@ -173,6 +169,8 @@ export default function createPublishRouter(
             }
             return res.status(502).json({ error: "GitHub could not create the post" });
         }
+        if (blog) archive.committed(post.url);
+        return res.status(201).json({ message: "Content created successfully", url: post.url });
     });
 
     return router;

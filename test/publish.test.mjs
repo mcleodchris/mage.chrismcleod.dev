@@ -171,6 +171,79 @@ test("no drafts, malformed posts or duplicate URLs can cause a commit", async (t
     assert.equal(github.request.mock.callCount(), 0);
 });
 
+test("the same permalink on two UTC dates creates only one GitHub file", async (t) => {
+    const live = [previous];
+    const { post, github, archive } = await setup(t, () => Response.json({ posts: live }));
+    const first = await post(blog());
+    assert.equal(first.status, 201);
+    live.push({ title: "New Post", date, url: (await first.json()).url });
+
+    const second = await post(blog({ date: "2026-12-23T00:00:00Z" }));
+    assert.equal(second.status, 409);
+    assert.equal(archive.mock.callCount(), 1);
+    assert.equal(github.request.mock.callCount(), 1);
+});
+
+test("a concurrent publish cannot claim a URL while the first GitHub write is pending", async (t) => {
+    const { post, list, github } = await setup(t);
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    github.request.mock.mockImplementationOnce(() => {
+        started.resolve();
+        return finish.promise;
+    });
+    const first = post(blog());
+    await started.promise;
+    try {
+        const duplicate = await post(blog({ title: "New/Post", date: "2026-12-23T00:00:00Z" }));
+        assert.equal(duplicate.status, 409);
+        assert.equal(github.request.mock.callCount(), 1);
+        assert.deepEqual((await (await list()).json()).posts, [previous]);
+    } finally {
+        finish.resolve();
+    }
+    assert.equal((await first).status, 201);
+});
+
+test("a committed URL stays reserved across stale refreshes until the archive takes over", async (t) => {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const live = [previous];
+    const { post, list, github, archive } = await setup(t, () => Response.json({ posts: live }));
+    const first = await post(blog());
+    assert.equal(first.status, 201);
+    const published = { title: "New Post", date, url: (await first.json()).url };
+    const retry = blog({ date: "2026-12-23T00:00:00Z" });
+    now += 5 * 60_000;
+    assert.equal((await post(retry)).status, 409);
+    assert.deepEqual((await (await list()).json()).posts, [previous]);
+
+    live.push(published);
+    now += 5 * 60_000;
+    assert.deepEqual((await (await list()).json()).posts, live);
+    assert.equal((await post(retry)).status, 409);
+    assert.equal(archive.mock.callCount(), 3);
+    assert.equal(github.request.mock.callCount(), 1);
+
+    // A later removal from the public archive must free the URL.
+    live.pop();
+    now += 5 * 60_000;
+    assert.equal((await post(retry)).status, 201);
+});
+
+test("a failed archive refresh preserves known URLs and allows an unrelated post", async (t) => {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const { post, github, archive } = await setup(t);
+    assert.equal((await post(blog())).status, 201);
+    now += 5 * 60_000;
+    archive.mock.mockImplementation(() => new Response(null, { status: 503 }));
+    assert.equal((await post(blog({ title: previous.title }))).status, 409);
+    assert.equal((await post(blog({ date: "2026-12-23T00:00:00Z" }))).status, 409);
+    assert.equal((await post(blog({ title: "Another post" }))).status, 201);
+    assert.equal(github.request.mock.callCount(), 2);
+});
+
 test("photos keep their own destination and blog publishing never falls back to it", async (t) => {
     const { post, github, archive } = await setup(t);
     delete process.env.MICROPUB_REPO;
@@ -206,15 +279,18 @@ test("archive failures can be retried, and do not block publishing", async (t) =
     github.request.mock.mockImplementationOnce(async () => {
         throw Object.assign(new Error('missing "sha"'), { status: 422 });
     });
-    assert.equal((await post(blog())).status, 409);
+    const retry = blog({ title: "Retry this post" });
+    assert.equal((await post(retry)).status, 409);
     github.request.mock.mockImplementationOnce(async () => {
         throw new Error("secret");
     });
-    const failure = await post(blog());
+    const failure = await post(retry);
     assert.equal(failure.status, 502);
     assert.doesNotMatch(await failure.text(), /secret/);
     assert.doesNotMatch(
         JSON.stringify(log.error.mock.calls.map((call) => call.arguments)),
         /secret/,
     );
+    assert.equal((await post(retry)).status, 201);
+    assert.equal(github.request.mock.callCount(), 4);
 });

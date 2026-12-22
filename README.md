@@ -92,7 +92,9 @@ For publishing, configure `GITHUB_OWNER` and a `GITHUB_TOKEN` with permission to
 
 Mage generates a UUID and current timestamp if omitted. The optional `date` is publication metadata. Even with a future date, the commit is immediate. Mage uses the site's slug rules for tags and the dated filename, then creates the Markdown file with YAML front matter. The site deployment generates the preview image and AT Protocol metadata.
 
-A 201 response includes the future post `url`. The site build may still be running. A draft flag or malformed post returns 400. Mage checks for an existing URL when the archive is available and never supplies a file SHA to overwrite content. A conflict returns 409. After a timeout, check the branch before retrying because the public archive can lag behind GitHub.
+A 201 response includes the future post `url`. The site build may still be running. A draft flag or malformed post returns 400. A duplicate permalink or file conflict returns 409. Changing the date changes the filename but leaves the permalink unchanged.
+
+Mage reserves a permalink during the GitHub write. It releases the reservation on failure and keeps successful writes reserved until a refreshed archive lists them. If the archive is unavailable, Mage checks its last successful index and local reservations. These checks apply within one running Mage process. After a timeout, check the branch before retrying, especially if Mage restarted or runs on multiple replicas. GitHub file creation never supplies a SHA to overwrite an existing file.
 
 ### Description suggestions
 
