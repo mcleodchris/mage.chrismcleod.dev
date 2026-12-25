@@ -43,6 +43,7 @@ Mage handles image uploads, blog and photo publishing, Micropub posts and Bridgy
 Send `Authorization: Bearer <SHARED_SECRET>` to protected routes. The photo webhook, API documentation, OpenAPI JSON and token check are mounted before Bearer authentication.
 
 ### Main Endpoints
+- [`POST /micropub`](#bookmarks) — Create a bookmark, note or like
 - `POST /micropub/media` — Upload image (multipart/form-data, Bearer token required)
 - `GET /images/list` — List all image metadata
 - `GET /images/image/:index` — Get image metadata by index
@@ -64,6 +65,33 @@ curl -X POST \
 ```
 
 Replace `<your_token>` with your Bearer token, and `image.jpg` with your image file path.
+
+## Bookmarks
+
+Controlplane requests an editable title on paste via `POST /micropub/bookmark-title`. This Bearer-authenticated endpoint accepts `{"url":"https://example.org/article"}` and returns `{"title":"…"}`. It reads the HTML title first, then falls back to Open Graph and Twitter titles. A page with no title returns an empty string. Lookup never publishes anything.
+
+Mage requests public HTTP and HTTPS pages on their default ports, without forwarding the Bearer token or cookies. It checks the destination at each redirect and limits lookup to three redirects, six seconds and the first 256 KiB of HTML. Pages requiring JavaScript or sign-in may need a manual title.
+
+To publish, Controlplane sends a separate request to `POST /micropub` with the usual Bearer token. Provide one HTTP or HTTPS URL in `bookmark-of` and the final title in `name`. Mage preserves the query string and fragment and uses the submitted title without another lookup. A Markdown comment, tags and an ISO publication date with a time zone are optional.
+
+```json
+{
+  "type": ["h-entry"],
+  "properties": {
+    "bookmark-of": ["https://example.org/walks#islands"],
+    "name": ["A short walk in the Isles"],
+    "content": ["Try the **coastal** route."],
+    "category": ["Walking", "Day Trips"],
+    "published": ["2026-12-22T14:30:00.000Z"]
+  }
+}
+```
+
+Mage uses `GITHUB_OWNER`, `GITHUB_TOKEN` and `BLOG_REPO` (falling back to `MICROPUB_REPO`). The branch is `BLOG_BRANCH` or `develop`. The example creates `src/bookmarks/2026-12-22-a-short-walk-in-the-isles.md` with a UUID, UTC date, title, `bookmarkOf`, and tags `walking` and `day-trips`. Without a date Mage uses the current time. The commit is immediate.
+
+After GitHub accepts the file, Mage returns 202 with the future page URL in both `Location` and the JSON `url` field. The example gives `https://chrismcleod.dev/bookmarks/a-short-walk-in-the-isles/`. Set `SITE_BASE_URL` to override the origin. The page appears after the site build.
+
+An invalid bookmark returns 400. A title that would reuse a known page URL or a GitHub file conflict returns 409. Mage checks the public [bookmark index](https://chrismcleod.dev/bookmarks/data.json) and holds new URLs in memory until a site build includes them. As with blog posts, the index is cached for five minutes and an outage leaves only the last successful index and this process’s reservations available. Check the branch after a timeout before retrying.
 
 ## Blog posts
 

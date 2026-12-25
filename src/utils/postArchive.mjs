@@ -64,8 +64,29 @@ async function fetchPosts() {
     return links;
 }
 
+// The bookmark index calls the external address "url" and the site's own URL "permalink".
+export async function fetchBookmarkPermalinks() {
+    const response = await fetch(`${siteOrigin}/bookmarks/data.json`, {
+        signal: AbortSignal.timeout(10_000),
+        redirect: "error",
+    });
+    if (!response.ok) throw new Error("Could not read bookmark index");
+    const { bookmarks } = await response.json();
+    const links = [];
+    for (const item of bookmarks) {
+        const url = item?.permalink;
+        if (typeof url !== "string" || !URL.canParse(url, siteOrigin)) continue;
+        const link = new URL(url, siteOrigin);
+        if (link.origin === siteOrigin && /^\/bookmarks\/[^/]+\/$/.test(link.pathname)) {
+            links.push({ url: link.pathname });
+        }
+    }
+    if (!links.length) throw new Error("No valid bookmark permalinks");
+    return links;
+}
+
 /** Keep confirmed public links separate from writes waiting for a site build. */
-export function createPostArchive() {
+export function createPostArchive(load = fetchPosts) {
     let pending;
     let expires;
     let published = new Set();
@@ -83,7 +104,7 @@ export function createPostArchive() {
     function list() {
         if (!pending || Date.now() >= expires) {
             expires = Date.now() + 5 * 60_000;
-            pending = fetchPosts()
+            pending = load()
                 .then(index)
                 .catch((error) => {
                     pending = undefined;
