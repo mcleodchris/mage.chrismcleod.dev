@@ -10,11 +10,11 @@ import authcheckRouter from "./routes/authcheck.mjs";
 import hobbyRouter from "./routes/hobby.mjs";
 import imagesRouter from "./routes/images.mjs";
 import createMicropubRouter from "./routes/micropub.mjs";
-import notesRouter from "./routes/notes.mjs";
 import openaiRouter from "./routes/openai.mjs";
 import openapiRouter from "./routes/openapi.mjs";
 import photosRouter from "./routes/photos.mjs";
 import createPublishRouter from "./routes/publish.mjs";
+import siteFeedsRouter from "./routes/siteFeeds.mjs";
 import { createBunnyStorageConfig } from "./utils/bunnyStorage.mjs";
 import { createDatabaseConnection } from "./utils/cosmosDb.mjs";
 import log, { describeError } from "./utils/logger.mjs";
@@ -74,7 +74,7 @@ app.use(json);
 
 // Routes
 app.use("/micropub", createMicropubRouter());
-app.use("/notes", notesRouter);
+app.use(siteFeedsRouter);
 app.use("/images", imagesRouter);
 app.use("/hobby", hobbyRouter);
 

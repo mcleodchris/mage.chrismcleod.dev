@@ -1,7 +1,7 @@
 
 # Mage
 
-Mage handles image uploads, blog and photo publishing, Micropub posts and Bridgy cross-posting for photos and notes. It uses Azure Cosmos DB and Bunny Storage.
+Mage handles image uploads, blog and photo publishing, Micropub posts and Bridgy cross-posting for photos, notes and blog posts. It uses Azure Cosmos DB and Bunny Storage.
 
 
 ## Project Structure
@@ -29,7 +29,7 @@ Mage handles image uploads, blog and photo publishing, Micropub posts and Bridgy
 5. Start the server: `npm start`
 
 ### Required Environment Variables
-- `SHARED_SECRET` (Bearer token for protected routes, including both notes endpoints)
+- `SHARED_SECRET` (Bearer token for protected routes, including the site webhooks and note syndication links)
 - `COSMOS_CONNECTION_STRING`, `COSMOS_DATABASE`, `COSMOS_CONTAINER` (Azure Cosmos DB)
 - `STORAGE_ACCOUNT`, `STORAGE_KEY`, `CONTAINER_NAME` (Azure Blob Storage)
 - `BUNNY_CONTAINER`, `BUNNY_ACCESS_KEY`, `BUNNY_REGION` (Bunny Storage)
@@ -50,7 +50,8 @@ Send `Authorization: Bearer <SHARED_SECRET>` to protected routes. The photo webh
 - [`GET /posts` and `POST /publish`](#blog-posts) — Find existing blog posts and create a published post
 - [`POST /openai/generate-post-description`](#description-suggestions) — Suggest a blog post description
 - `POST /photos/webhook` — Netlify webhook for photo feed updates
-- [`POST /notes/webhook`](#cross-posting-notes) — Initialize, preview or cross-post notes with Bridgy (Bearer required)
+- [`POST /blog/webhook`](#cross-posting-notes-and-blog-posts) — Initialize, preview or cross-post blog posts to Mastodon (Bearer required)
+- [`POST /notes/webhook`](#cross-posting-notes-and-blog-posts) — Initialize, preview or cross-post notes with Bridgy (Bearer required)
 - [`GET /notes/syndication`](#syndication-links) — List confirmed Mastodon and Bluesky copies of notes (Bearer required)
 - `GET /api-docs` — Swagger/OpenAPI documentation
 - `GET /openapi.json` — Machine-readable API specification
@@ -134,61 +135,50 @@ Mage sends up to 512 characters of the title and 32,000 characters of Markdown t
 
 The endpoint shares `OPENAI_API_KEY`, `OPENAI_MODEL` and `OPENAI_BASE_URL` with image alt text generation. The model defaults to `gpt-5.4-mini`. Without an API key, generation returns 503 and manual descriptions remain available.
 
-## Cross-posting notes
+## Cross-posting notes and blog posts
 
-The notes webhook reads [the notes JSON Feed](https://chrismcleod.dev/follow/notes/feed.json) to find new notes. It sends [Bridgy Publish](https://brid.gy/about#publish-webmention) one form-encoded Webmention per destination. The only fields are the canonical note URL as `source` and `https://brid.gy/publish/mastodon` or `https://brid.gy/publish/bluesky` as `target`. Bridgy reads the public note's microformats and publication links. Mage ignores `_posse` and needs no social network credentials.
+| Webhook | Public JSON Feed | Bridgy destinations |
+|---|---|---|
+| `POST /notes/webhook` | [Notes](https://chrismcleod.dev/follow/notes/feed.json) | Mastodon and Bluesky |
+| `POST /blog/webhook` | [Blog](https://chrismcleod.dev/follow/blog/feed.json) | Mastodon only. Sequoia handles Bluesky. |
+
+Mage sends [Bridgy Publish](https://brid.gy/about#publish-webmention) one form-encoded Webmention per destination. The only fields are the canonical page URL as `source` and `https://brid.gy/publish/mastodon` or `https://brid.gy/publish/bluesky` as `target`. Bridgy reads the public page's microformats and publication links. Mage ignores `_posse` and needs no social network credentials.
 
 ### Configuration
 
 - Set Mage's `SHARED_SECRET`, `COSMOS_CONNECTION_STRING` and `COSMOS_DATABASE`. Use HTTPS. Grant the Mage database identity container metadata read, item read, query, create and replace access.
-- Mage uses `NOTES_CROSSPOST_CONTAINER` if set, otherwise `CROSSPOST_CONTAINER`, defaulting to `crosspost`. Use the same database and container on every replica. Mage never creates a container.
+- Both feeds use `NOTES_CROSSPOST_CONTAINER` if set, otherwise `CROSSPOST_CONTAINER`, defaulting to `crosspost`. Use the same database and container on every replica. Mage never creates a container.
 - Use a single write region and a single partition key of `/id`, `/source`, `/type`, `/url` or `/partitionKey`. The container must allow multiple records per URL. If the photo container has a different key or conflicting uniqueness constraints, provision a dedicated container with `/id` and set only `NOTES_CROSSPOST_CONTAINER` to its name. Keep the records indefinitely.
 
 ### Safe first run
 
-Keep the website webhook disabled and avoid publishing new notes during these steps. Deploy Mage first. From a machine with access to Mage, load the existing `MAGE_API_TOKEN` (Mage's `SHARED_SECRET`) securely into your shell environment. Keep shell tracing off. The helper uses the same origin as the website's sync scripts.
+Deploy Mage before enabling the new webhook in the website workflow. Avoid publishing to that feed during setup. The two feeds have independent baselines. If notes are already running, leave them running and follow these steps for `blog` only. For a new notes installation substitute `notes` for `blog`.
+
+From a machine with access to Mage, load the existing `MAGE_API_TOKEN` (Mage's `SHARED_SECRET`) securely into your shell environment and keep shell tracing off.
 
 ```bash
-mage_notes_webhook() {
+mage_feed_webhook() {
   curl --fail-with-body --silent --show-error \
     -H "Authorization: Bearer ${MAGE_API_TOKEN:?}" \
-    -H 'Content-Type: application/json' \
-    --data "{\"mode\":\"$1\"}" https://mage.chrismcleod.dev/notes/webhook
+    --json "{\"mode\":\"$2\"}" "https://mage.chrismcleod.dev/$1/webhook"
 }
 ```
 
-1. Run `mage_notes_webhook dry-run`. Expect `initialized: false`, a `baselineCount` matching the distinct current feed URLs and empty `actions`. This only reads data. If already initialized, check the existing cutoff and actions before proceeding.
-2. Run `mage_notes_webhook initialize` once. Verify `initialized: true`, the count, the UTC `initializedAt` timestamp and empty `actions`. This creates one baseline and sends nothing. Repeating it preserves the original baseline. Never initialize from a deployment workflow.
-3. Run `mage_notes_webhook dry-run` again. Expect the same cutoff and empty `actions` for an unchanged feed. Stop if unexpected URLs appear. To preview a new note before enabling automation, publish it on the website after initialization and repeat the dry run. Expect one `would-send` action per destination for that URL.
-4. Only after reviewing the preview, enable the production deployment step below. A manual `mage_notes_webhook publish` also sends eligible Webmentions immediately. Disable the step to pause future calls. Retain the baseline and delivery records when resuming.
-
-### Website GitHub Actions integration
-
-In the website's `.github/workflows/deploy-to-bunny.yml`, add this step after `Deploy to BunnyCDN` and its cache purge, once the public feed and note URLs are live. The deployment job already connects to Tailscale. Reuse the `MAGE_API_TOKEN` secret from `Sync data` and `Sync images` by passing it to this step too. Keep it out of the pull request workflow.
-
-```yaml
-- name: Cross-post new notes via Mage
-  if: github.ref == 'refs/heads/develop'
-  env:
-    MAGE_API_TOKEN: ${{ secrets.MAGE_API_TOKEN }}
-  run: |
-    curl --fail-with-body --silent --show-error \
-      --connect-timeout 10 --max-time 180 --retry 3 --retry-max-time 600 \
-      -H "Authorization: Bearer ${MAGE_API_TOKEN:?}" \
-      -H 'Content-Type: application/json' \
-      --data '{"mode":"publish"}' https://mage.chrismcleod.dev/notes/webhook
-```
+1. Run `mage_feed_webhook blog dry-run`. Expect `initialized: false`, a `baselineCount` matching the distinct current feed URLs and empty `actions`. This only reads data. If already initialized, check the existing cutoff and actions before proceeding.
+2. Run `mage_feed_webhook blog initialize` once. Verify `initialized: true`, the count, the UTC `initializedAt` timestamp and empty `actions`. This creates one baseline and sends nothing. Repeating it preserves the original baseline. Never initialize from a deployment workflow.
+3. Run `mage_feed_webhook blog dry-run` again. Expect the same cutoff and empty `actions` for an unchanged feed. If a new post has appeared since initialization, expect just one `would-send` for Mastodon. Stop if unexpected URLs appear.
+4. Enable the webhook in the [website deployment workflow](https://github.com/mcleodchris/next.chrismcleod.dev/blob/develop/.github/workflows/deploy-to-bunny.yml). It uses the same token to call both webhooks with `{"mode":"publish"}` after verifying the live site and rechecking the `develop` revision. A manual `mage_feed_webhook blog publish` also sends eligible Webmentions immediately. Keep the baseline and delivery records if you pause automation.
 
 ### Delivery and retries
 
 - Send exactly one JSON field, `mode`. Missing or invalid modes return 400, invalid credentials return 401, and publishing before initialization returns 409. A concurrent initializer can receive 409. Check with a dry run.
-- Mage validates the entire feed before writing. Each item needs a nonempty string ID, an ISO publication timestamp with timezone and a canonical `https://chrismcleod.dev/notes/YYYYMMDDHHmm/` URL. An empty or malformed feed returns 502. Only URLs outside the baseline with `initializedAt < date_published <= now` are eligible. Mage also skips permalinks dated before the initialization minute in UTC, protecting older notes that resurface with changed metadata. This deliberately excludes backdated posts.
-- The `notes-baseline` document stores the cutoff and original URLs. Documents named `note-YYYYMMDDHHmm-<destination>` track each URL independently. Edits and feed ID changes leave the identity intact. Existing photos retain their original IDs, `webmentionSent` values and skip-on-existence behaviour.
+- Mage validates the entire feed before writing. Each item needs a nonempty string ID, an ISO publication timestamp with timezone and a canonical `https://chrismcleod.dev/notes/YYYYMMDDHHmm/` or `https://chrismcleod.dev/blog/<slug>/` URL matching its feed. An empty or malformed feed returns 502. Only URLs outside the baseline with `initializedAt < date_published <= now` are eligible. For notes, Mage also skips permalinks dated before the initialization minute in UTC, protecting older notes that resurface with changed metadata. This deliberately excludes backdated posts.
+- The `notes-baseline` and `blog-baseline` documents store the respective cutoffs and original URLs. Delivery IDs are `note-YYYYMMDDHHmm-<destination>` and `post-<SHA-256 of URL>-mastodon`. Changes to the text or feed ID do not resend a URL. Changing a blog slug creates a new URL. Existing photos retain their original IDs, `webmentionSent` values and skip-on-existence behaviour.
 - Before sending anything, Mage saves every new delivery in the feed as `waiting`. If only one destination is saved before a storage error, the next call uses that record to recover the missing destination even if the note has left the feed. If a result write fails, the other deliveries can still proceed on a later call.
-- Each destination has a shared `notes-destination-<destination>` record. Mage uses [conditional Cosmos DB writes](https://learn.microsoft.com/en-us/azure/cosmos-db/database-transactions-optimistic-concurrency) to reserve the destination and then the individual delivery for 90 seconds. Overlapping calls honour the same cooldown, and a busy Mastodon account leaves Bluesky available.
+- The feeds share the existing `notes-destination-mastodon` record. Only notes use `notes-destination-bluesky`. Mage uses [conditional Cosmos DB writes](https://learn.microsoft.com/en-us/azure/cosmos-db/database-transactions-optimistic-concurrency) to reserve the destination and then the individual delivery for 90 seconds. Overlapping calls honour the same cooldown, and a busy Mastodon account leaves Bluesky available.
 - Webmention requests time out after 20 seconds. Successful HTTP 2xx responses are saved immediately. The external request and database write cannot be made atomic. After a crash or lost response, a later call can resubmit the same source and target. If [Bridgy confirms previous publication](https://github.com/snarfed/bridgy/blob/main/publish.py) with an already-published error and original post URL, Mage records success and reports `already-published`.
 - A completed call returns 200. A publish with failed, deferred or busy work returns 503 with `Retry-After` in seconds. Inspect `actions` for the destination, outcome, HTTP status or network error, and `retryAt` in Unix milliseconds. Storage errors return 500 or 503. Logs omit tokens and response bodies.
-- A 429 or failed response with `Retry-After` pauses that destination. Transient failures back off from one minute to one hour. Other 4xx rejections wait one hour by default. Check the page and Bridgy account for persistent rejections. After the delay, rerun the step or use a later deployment. Mage has no background timer. Pending deliveries survive feed rotation. Trigger the webhook often enough to see every new note before it leaves the feed.
+- A 429 or failed response with `Retry-After` pauses that destination. Transient failures back off from one minute to one hour. Other 4xx rejections wait one hour by default. Check the page and Bridgy account for persistent rejections. After the delay, rerun the step or use a later deployment. Mage has no background timer. Pending deliveries survive feed rotation. Trigger each webhook often enough to see every new entry before it leaves the feed.
 
 ### Syndication links
 

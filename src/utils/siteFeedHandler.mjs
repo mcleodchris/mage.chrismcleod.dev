@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
     destinations,
     retryAfterSeconds,
@@ -5,16 +6,34 @@ import {
     validatedSyndicationUrl,
 } from "./bridgy.mjs";
 import log from "./logger.mjs";
+import { siteOrigin } from "./postArchive.mjs";
+import { slug } from "./templates.mjs";
 import { validDate } from "./validDate.mjs";
 
 const source = "chrismcleod.dev";
-const feedUrl = "https://chrismcleod.dev/follow/notes/feed.json";
 const common = { source, partitionKey: source, ttl: -1 };
-const baselineKey = { ...common, id: "notes-baseline", type: "notes-baseline", url: feedUrl };
+const notes = {
+    name: "notes",
+    type: "note",
+    feedUrl: `${siteOrigin}/follow/notes/feed.json`,
+    destinations,
+    validUrl: validNoteUrl,
+    deliveryId: (url, destination) => `note-${permalinkMinute(url)}-${destination}`,
+};
+const blog = {
+    name: "blog",
+    type: "post",
+    feedUrl: `${siteOrigin}/follow/blog/feed.json`,
+    destinations: ["mastodon"],
+    validUrl: validPostUrl,
+    // Keep long and percent-encoded slugs out of Cosmos item IDs.
+    deliveryId: (url, destination) =>
+        `post-${createHash("sha256").update(url).digest("hex")}-${destination}`,
+};
 const sendTimeoutMs = 20_000;
 const leaseMs = 90_000;
 
-export class NoteFeedError extends Error {
+export class SiteFeedError extends Error {
     constructor(status, message, retryAfter) {
         super(message);
         this.status = status;
@@ -31,7 +50,24 @@ function validNoteUrl(url) {
     return validDate(`${year}-${month}-${day}T${hour}:${minute}:00Z`);
 }
 
-async function fetchNotes() {
+function validPostUrl(url) {
+    const match =
+        typeof url === "string" && /^https:\/\/chrismcleod\.dev\/blog\/([^/]+)\/$/.exec(url);
+    if (!match) return false;
+    try {
+        const name = decodeURIComponent(match[1]);
+        // Round-trip the site's slug rule, including encoded emoji. Reject aliases and subpaths.
+        return (
+            !/\p{Cc}/u.test(name) &&
+            !/^page-\d+$/.test(name) &&
+            new URL(`/blog/${slug(name)}/`, siteOrigin).href === url
+        );
+    } catch {
+        return false;
+    }
+}
+
+async function fetchEntries({ feedUrl, name, type, validUrl }) {
     let feed;
     try {
         const response = await fetch(feedUrl, {
@@ -40,16 +76,16 @@ async function fetchNotes() {
         });
         if (!response.ok) {
             await response.body?.cancel().catch(() => {});
-            throw new NoteFeedError(
+            throw new SiteFeedError(
                 response.status === 429 ? 503 : 502,
-                `Notes feed returned HTTP ${response.status}`,
+                `${name} feed returned HTTP ${response.status}`,
                 retryAfterSeconds(response) || 60,
             );
         }
         feed = await response.json();
     } catch (error) {
-        if (error instanceof NoteFeedError) throw error;
-        throw new NoteFeedError(502, "Could not fetch or decode the notes feed", 60);
+        if (error instanceof SiteFeedError) throw error;
+        throw new SiteFeedError(502, `Could not fetch or decode the ${name} feed`, 60);
     }
 
     // Validate the entire snapshot before any writes, especially during initialisation.
@@ -61,29 +97,25 @@ async function fetchNotes() {
         !Array.isArray(feed.items) ||
         !feed.items.length
     ) {
-        throw new NoteFeedError(502, "Invalid or empty notes feed");
+        throw new SiteFeedError(502, `Invalid or empty ${name} feed`);
     }
-    const notes = new Map();
+    const entries = new Map();
     for (const [index, item] of feed.items.entries()) {
         if (
             typeof item?.id !== "string" ||
             !item.id.trim() ||
-            !validNoteUrl(item.url) ||
+            !validUrl(item.url) ||
             !validDate(item.date_published)
         ) {
-            throw new NoteFeedError(502, `Invalid note at feed index ${index}`);
+            throw new SiteFeedError(502, `Invalid ${type} at feed index ${index}`);
         }
-        notes.set(item.url, { url: item.url, datePublished: item.date_published });
+        entries.set(item.url, { url: item.url, datePublished: item.date_published });
     }
-    return [...notes.values()];
+    return [...entries.values()];
 }
 
 function permalinkMinute(url) {
     return url.split("/").at(-2);
-}
-
-function deliveryId(url, destination) {
-    return `note-${permalinkMinute(url)}-${destination}`;
 }
 
 /** Read confirmed copies, including notes that have rotated out of the feed. */
@@ -100,16 +132,16 @@ export async function listNoteSyndications(container) {
     const copies = new Map();
     for (const { url, destination, syndicationUrl } of resources) {
         if (!validNoteUrl(url) || !validatedSyndicationUrl(destination, syndicationUrl)) continue;
-        copies.set(deliveryId(url, destination), { url, destination, syndicationUrl });
+        copies.set(notes.deliveryId(url, destination), { url, destination, syndicationUrl });
     }
     return [...copies.values()];
 }
 
-function waitingDelivery({ url, datePublished }, destination) {
+function waitingDelivery(feed, { url, datePublished }, destination) {
     return {
-        id: deliveryId(url, destination),
+        id: feed.deliveryId(url, destination),
         ...common,
-        type: "note",
+        type: feed.type,
         url,
         datePublished,
         destination,
@@ -119,49 +151,50 @@ function waitingDelivery({ url, datePublished }, destination) {
     };
 }
 
-async function planDeliveries(container, key, baseline, notes) {
+async function planDeliveries(container, key, baseline, feed, entries) {
     const cutoff = Date.parse(baseline.initializedAt);
     const firstMinute = new Date(cutoff).toISOString().replace(/\D/g, "").slice(0, 12);
     const historical = new Set(baseline.urls);
     const eligible = ({ url, datePublished }) => {
-        // Old permalinks outside the baseline can resurface with changed metadata.
+        // Notes also encode the original publication minute in their permalink.
         const published = Date.parse(datePublished);
         return (
             !historical.has(url) &&
-            permalinkMinute(url) >= firstMinute &&
+            (feed !== notes || permalinkMinute(url) >= firstMinute) &&
             published > cutoff &&
             published <= Date.now()
         );
     };
-    const fresh = notes.filter(eligible);
+    const fresh = entries.filter(eligible);
     const jobs = new Map();
-    for (const note of fresh) {
-        for (const destination of destinations) {
-            const job = waitingDelivery(note, destination);
+    for (const entry of fresh) {
+        for (const destination of feed.destinations) {
+            const job = waitingDelivery(feed, entry, destination);
             jobs.set(job.id, job);
         }
     }
     const { resources } = await container.items
         .query({
-            query: `SELECT * FROM c WHERE c.type = "note" AND c.source = @source
+            query: `SELECT * FROM c WHERE c.type = @type AND c.source = @source
             AND (c.state != "sent" OR ARRAY_CONTAINS(@urls, c.url))`,
             parameters: [
+                { name: "@type", value: feed.type },
                 { name: "@source", value: source },
-                { name: "@urls", value: fresh.map((note) => note.url) },
+                { name: "@urls", value: fresh.map((entry) => entry.url) },
             ],
         })
         .fetchAll();
     for (const record of resources) {
         if (
             !record._etag ||
-            !validNoteUrl(record.url) ||
+            !feed.validUrl(record.url) ||
             !validDate(record.datePublished) ||
-            !destinations.includes(record.destination) ||
-            record.id !== deliveryId(record.url, record.destination) ||
+            !feed.destinations.includes(record.destination) ||
+            record.id !== feed.deliveryId(record.url, record.destination) ||
             !["sent", "failed", "sending", "waiting"].includes(record.state) ||
             (record.state !== "sent" && !Number.isFinite(record.retryAt))
         ) {
-            throw new NoteFeedError(500, "Invalid note delivery record");
+            throw new SiteFeedError(500, `Invalid ${feed.type} delivery record`);
         }
         jobs.set(record.id, record);
     }
@@ -170,8 +203,8 @@ async function planDeliveries(container, key, baseline, notes) {
     // The query omits sent deliveries outside the feed, so check before recreating one.
     for (const record of resources) {
         if (record.state !== "waiting" || !eligible(record)) continue;
-        for (const destination of destinations) {
-            const job = waitingDelivery(record, destination);
+        for (const destination of feed.destinations) {
+            const job = waitingDelivery(feed, record, destination);
             if (jobs.has(job.id)) continue;
             const { resource } = await container.item(job.id, job[key]).read();
             if (!resource) jobs.set(job.id, job);
@@ -201,7 +234,7 @@ async function trySave(container, key, record) {
 }
 
 // Persist the whole snapshot before any Webmention. A failed result write must
-// not strand the other destination or a later note when the feed rolls over.
+// not strand the other destination or a later entry when the feed rolls over.
 async function enqueue(container, key, jobs) {
     for (const job of jobs) {
         if (job._etag) continue;
@@ -212,11 +245,13 @@ async function enqueue(container, key, jobs) {
 }
 
 async function readDestination(container, key, destination) {
+    // Both feeds use the same Mastodon account. Preserve the original lease key
+    // even when the container is partitioned by URL.
     const initial = {
         ...common,
         id: `notes-destination-${destination}`,
         type: "notes-destination",
-        url: feedUrl,
+        url: notes.feedUrl,
         destination,
         retryAt: 0,
     };
@@ -229,7 +264,7 @@ async function readDestination(container, key, destination) {
         resource.destination !== destination ||
         !Number.isFinite(resource.retryAt)
     ) {
-        throw new NoteFeedError(500, "Invalid note destination record");
+        throw new SiteFeedError(500, "Invalid destination record");
     }
     return resource;
 }
@@ -242,7 +277,7 @@ async function deliver(container, key, job, dryRun) {
     if (until > Date.now()) return { ...action, outcome: "deferred", retryAt: until };
     if (dryRun) return { ...action, outcome: job.attempts ? "would-retry" : "would-send" };
 
-    // All notes for a destination contend on one ETag. Even a stale read of an
+    // All entries for a destination contend on one ETag. Even a stale read of an
     // idle destination cannot overwrite another worker's lease or Retry-After.
     const leaseUntil = Date.now() + leaseMs;
     const busy = { ...action, outcome: "busy", retryAt: leaseUntil };
@@ -250,7 +285,7 @@ async function deliver(container, key, job, dryRun) {
     const lease = await trySave(container, key, { ...gate, retryAt: leaseUntil });
     if (!lease) return busy;
     if (!lease._etag) {
-        throw new NoteFeedError(503, "Could not confirm destination lease", leaseMs / 1000);
+        throw new SiteFeedError(503, "Could not confirm destination lease", leaseMs / 1000);
     }
 
     let limited = false;
@@ -263,7 +298,7 @@ async function deliver(container, key, job, dryRun) {
         });
         if (!claimed) return busy;
         if (!claimed._etag || leaseUntil <= Date.now() + sendTimeoutMs) {
-            throw new NoteFeedError(503, "Could not confirm note delivery lease", leaseMs / 1000);
+            throw new SiteFeedError(503, "Could not confirm delivery lease", leaseMs / 1000);
         }
 
         const { ok, alreadyPublished, syndicationUrl, status, error, retryAfter } =
@@ -300,7 +335,7 @@ async function deliver(container, key, job, dryRun) {
     }
 }
 
-async function readBaseline(container) {
+async function readBaseline(container, feed) {
     // Use the existing crosspost container without assuming photos use /id.
     const { resource: metadata } = await container.read();
     const paths = metadata.partitionKey.paths;
@@ -308,9 +343,11 @@ async function readBaseline(container) {
         paths.length !== 1 ||
         !["/id", "/source", "/type", "/url", "/partitionKey"].includes(paths[0])
     ) {
-        throw new NoteFeedError(500, "Unsupported notes container partition key");
+        throw new SiteFeedError(500, "Unsupported crosspost container partition key");
     }
     const key = paths[0].slice(1);
+    const id = `${feed.name}-baseline`;
+    const baselineKey = { ...common, id, type: id, url: feed.feedUrl };
     const { resource: baseline } = await container.item(baselineKey.id, baselineKey[key]).read();
     if (
         baseline &&
@@ -319,25 +356,25 @@ async function readBaseline(container) {
             !validDate(baseline.initializedAt) ||
             !Array.isArray(baseline.urls) ||
             !baseline.urls.length ||
-            !baseline.urls.every(validNoteUrl))
+            !baseline.urls.every(feed.validUrl))
     ) {
-        throw new NoteFeedError(500, "Invalid notes baseline");
+        throw new SiteFeedError(500, `Invalid ${feed.name} baseline`);
     }
-    return { baseline, key };
+    return { baseline, baselineKey, key };
 }
 
-/** Process a snapshot of the notes feed using durable, per-destination claims. */
-export async function processNoteFeed(container, mode) {
+/** Process one public feed using durable, per-destination claims. */
+async function processFeed(container, mode, feed) {
     if (!["initialize", "dry-run", "publish"].includes(mode)) {
-        throw new NoteFeedError(400, "Expected mode initialize, dry-run or publish");
+        throw new SiteFeedError(400, "Expected mode initialize, dry-run or publish");
     }
-    const { baseline, key } = await readBaseline(container);
+    const { baseline, baselineKey, key } = await readBaseline(container, feed);
     if (!baseline && mode === "publish") {
-        throw new NoteFeedError(409, "Initialize the notes baseline before publishing");
+        throw new SiteFeedError(409, `Initialize the ${feed.name} baseline before publishing`);
     }
     if (!baseline) {
-        const notes = await fetchNotes();
-        const urls = notes.map((note) => note.url);
+        const entries = await fetchEntries(feed);
+        const urls = entries.map((entry) => entry.url);
         if (mode === "dry-run") {
             return { mode, initialized: false, baselineCount: urls.length, actions: [] };
         }
@@ -345,7 +382,8 @@ export async function processNoteFeed(container, mode) {
         try {
             await container.items.create({ ...baselineKey, initializedAt, urls });
         } catch (error) {
-            if (error.code === 409) throw new NoteFeedError(409, "Notes baseline already exists");
+            if (error.code === 409)
+                throw new SiteFeedError(409, `${feed.name} baseline already exists`);
             throw error;
         }
         return { mode, initialized: true, initializedAt, baselineCount: urls.length, actions: [] };
@@ -360,13 +398,20 @@ export async function processNoteFeed(container, mode) {
     };
     if (mode === "initialize") return result;
 
-    const jobs = await planDeliveries(container, key, baseline, await fetchNotes());
+    const jobs = await planDeliveries(container, key, baseline, feed, await fetchEntries(feed));
     const dryRun = mode === "dry-run";
     if (!dryRun) await enqueue(container, key, jobs);
     for (const job of jobs) {
         const action = await deliver(container, key, job, dryRun);
-        log.log(action.retryAt ? "warn" : "info", "Note Webmention", { mode, ...action });
+        log.log(action.retryAt ? "warn" : "info", "Site Webmention", {
+            feed: feed.name,
+            mode,
+            ...action,
+        });
         result.actions.push(action);
     }
     return result;
 }
+
+export const processNoteFeed = (container, mode) => processFeed(container, mode, notes);
+export const processBlogFeed = (container, mode) => processFeed(container, mode, blog);

@@ -65,8 +65,8 @@ Required environment variables (see `.env` template):
 
 **Database & Storage:**
 - `COSMOS_CONNECTION_STRING`, `COSMOS_DATABASE`, `COSMOS_CONTAINER` - Azure Cosmos DB
-- `SHARED_SECRET` - Bearer token for protected routes including the notes webhook
-- `CROSSPOST_CONTAINER` - Photo and note records, defaults to `crosspost`. Optional `NOTES_CROSSPOST_CONTAINER` overrides storage for notes only.
+- `SHARED_SECRET` - Bearer token for protected routes including the notes and blog webhooks
+- `CROSSPOST_CONTAINER` - Photo, note and blog delivery records, defaults to `crosspost`. Optional `NOTES_CROSSPOST_CONTAINER` overrides storage for both notes and blog deliveries.
 - `BUNNY_CONTAINER`, `BUNNY_ACCESS_KEY`, `BUNNY_REGION` - Bunny Storage (primary)
 - `STORAGE_ACCOUNT`, `STORAGE_KEY`, `CONTAINER_NAME` - Azure Blob (optional, currently disabled)
 
@@ -158,7 +158,7 @@ Required environment variables (see `.env` template):
 Winston logger ([utils/logger.mjs](src/utils/logger.mjs)):
 - Debug mode: `NODE_ENV !== 'production'`
 - Usage: `log.info()`, `log.debug()`, `log.error()`, `log.warn()`
-- The notes webhook logs delivery outcomes without request credentials or upstream response bodies.
+- The notes and blog webhooks log delivery outcomes without request credentials or upstream response bodies.
 
 ## Code Conventions
 
@@ -202,6 +202,7 @@ Winston logger ([utils/logger.mjs](src/utils/logger.mjs)):
 | `GET /images/list` | Bearer | List all image metadata from Cosmos DB |
 | `GET /images/image/:index` | Bearer | Get specific image by index |
 | `POST /photos/webhook` | None | Netlify webhook for photo feed processing |
+| `POST /blog/webhook` | Bearer | Initialize, preview or publish blog posts to Mastodon through Bridgy. See [safe first run](README.md#safe-first-run). |
 | `POST /notes/webhook` | Bearer | Initialize, preview or publish notes through Bridgy. See [safe first run](README.md#safe-first-run). |
 | `GET /api-docs` | None | Swagger/OpenAPI documentation |
 
