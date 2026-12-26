@@ -244,6 +244,19 @@ test("a failed archive refresh preserves known URLs and allows an unrelated post
     assert.equal(github.request.mock.callCount(), 2);
 });
 
+for (const directory of ["src/blog", "src/blog/"]) {
+    test(`legacy BLOG_CONTENT_PATH=${directory} writes to src/posts and keeps the /blog/ URL`, async (t) => {
+        const { post, github } = await setup(t);
+        process.env.BLOG_CONTENT_PATH = directory;
+        const response = await post(blog());
+        assert.equal(response.status, 201);
+        assert.equal((await response.json()).url, "https://chrismcleod.dev/blog/new-post/");
+        assert.equal(github.request.mock.callCount(), 1);
+        const file = github.request.mock.calls[0].arguments[1];
+        assert.equal(file.path, "src/posts/2026-12-22-new-post.md");
+    });
+}
+
 test("photos keep their own destination and blog publishing never falls back to it", async (t) => {
     const { post, github, archive } = await setup(t);
     delete process.env.MICROPUB_REPO;

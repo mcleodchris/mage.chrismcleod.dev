@@ -145,14 +145,13 @@ export default function createPublishRouter(
                 .json({ error: "This post URL is already in use. Choose a different title." });
         }
 
-        const directory =
-            (blog ? process.env.BLOG_CONTENT_PATH : process.env.PHOTO_CONTENT_PATH) || "src/posts";
+        const directory = contentDirectory(blog);
         const { GITHUB_NAME: name, GITHUB_EMAIL: email } = process.env;
         try {
             await github.request("PUT /repos/{owner}/{repo}/contents/{path}", {
                 owner: process.env.GITHUB_OWNER,
                 repo,
-                path: `${directory.replace(/\/+$/, "")}/${post.filename}`,
+                path: `${directory}/${post.filename}`,
                 ...(blog && { branch: process.env.BLOG_BRANCH || "develop" }),
                 ...(name && email && { committer: { name, email } }),
                 message: `Create new ${type} content`,
@@ -174,6 +173,15 @@ export default function createPublishRouter(
     });
 
     return router;
+}
+
+function contentDirectory(blog) {
+    const configured = blog
+        ? process.env.BLOG_CONTENT_PATH?.trim()
+        : process.env.PHOTO_CONTENT_PATH;
+    const directory = (configured || "src/posts").replace(/\/+$/, "");
+    // Older stacks can still specify Mage's former default. Eleventy reads posts from src/posts.
+    return blog && directory === "src/blog" ? "src/posts" : directory;
 }
 
 function preparePhoto(data) {

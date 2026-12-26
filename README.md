@@ -69,7 +69,9 @@ Replace `<your_token>` with your Bearer token, and `image.jpg` with your image f
 
 All blog endpoints require a Bearer token. Controlplane saves drafts in the browser. Requesting a description sends the title and Markdown to Mage for summarisation. Only an explicit publish writes the post to GitHub.
 
-For publishing, configure `GITHUB_OWNER` and a `GITHUB_TOKEN` with permission to create files in the blog repository. Set `BLOG_REPO=next.chrismcleod.dev` or leave it unset to use the existing `MICROPUB_REPO`. Photo posts continue to use `GITHUB_REPO`. The blog branch defaults to `develop` and the directory to `src/posts`. Override those with `BLOG_BRANCH` and `BLOG_CONTENT_PATH` if needed. Set both `GITHUB_NAME` and `GITHUB_EMAIL` to specify the committer.
+For publishing, configure `GITHUB_OWNER` and a `GITHUB_TOKEN` with permission to create files in the blog repository. Set `BLOG_REPO=next.chrismcleod.dev` or leave it unset to use the existing `MICROPUB_REPO`. Photo posts continue to use `GITHUB_REPO`. Set both `GITHUB_NAME` and `GITHUB_EMAIL` to specify the committer.
+
+The blog branch defaults to `develop` and the source directory to `src/posts`. Override those with `BLOG_BRANCH` and `BLOG_CONTENT_PATH` if needed. On older stacks, remove `BLOG_CONTENT_PATH=src/blog/` or set it to `src/posts`. Mage treats the legacy `src/blog` value with or without a trailing slash as `src/posts`. Public links still use `/blog/{slug}/`.
 
 `GET /posts` returns a `posts` array with the `title`, canonical `url` and ISO `date` of every published post. Mage caches the [public archive](https://chrismcleod.dev/archive/posts.json) for five minutes. On the previous site design, a 404 triggers a read of the paginated archive. Search terms stay in Controlplane. If the archive cannot be loaded, the endpoint returns 502 and publishing remains available.
 
