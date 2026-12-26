@@ -89,7 +89,9 @@ To publish, Controlplane sends a separate request to `POST /micropub` with the u
 
 Mage uses `GITHUB_OWNER`, `GITHUB_TOKEN` and `BLOG_REPO` (falling back to `MICROPUB_REPO`). The branch is `BLOG_BRANCH` or `develop`. The example creates `src/bookmarks/2026-12-22-a-short-walk-in-the-isles.md` with a UUID, UTC date, title, `bookmarkOf`, and tags `walking` and `day-trips`. Without a date Mage uses the current time. The commit is immediate.
 
-After GitHub accepts the file, Mage returns 202 with the future page URL in both `Location` and the JSON `url` field. The example gives `https://chrismcleod.dev/bookmarks/a-short-walk-in-the-isles/`. Set `SITE_BASE_URL` to override the origin. The page appears after the site build.
+After GitHub accepts the file, Mage returns 202 with the future page URL in both `Location` and the JSON `url` field. The example gives `https://chrismcleod.dev/bookmarks/a-short-walk-in-the-isles/`. The page appears after the site build.
+
+Set `SITE_BASE_URL` to the public URL of the deployment you publish to. Mage uses it for the bookmark index and for bookmark, note and like URLs. For example, `https://preview.example.org/site` and `https://preview.example.org/site/` both use `https://preview.example.org/site/bookmarks/data.json` for duplicate checks.
 
 An invalid bookmark returns 400. A title that would reuse a known page URL or a GitHub file conflict returns 409. Mage checks the public [bookmark index](https://chrismcleod.dev/bookmarks/data.json) and holds new URLs in memory until a site build includes them. As with blog posts, the index is cached for five minutes and an outage leaves only the last successful index and this process’s reservations available. Check the branch after a timeout before retrying.
 

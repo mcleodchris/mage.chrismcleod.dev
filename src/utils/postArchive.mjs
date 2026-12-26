@@ -3,6 +3,13 @@ import { validDate } from "./validDate.mjs";
 
 export const siteOrigin = "https://chrismcleod.dev";
 
+export function micropubBaseUrl() {
+    const base = new URL(process.env.SITE_BASE_URL || siteOrigin);
+    // Resolve relative URLs under the configured directory, even for a base like /site.
+    if (!base.pathname.endsWith("/")) base.pathname += "/";
+    return base;
+}
+
 const hasClass = (name) => (node) => node.attribs.class?.split(/\s+/).includes(name);
 
 // The previous design has no JSON archive. The JSON feed only covers the latest
@@ -66,7 +73,8 @@ async function fetchPosts() {
 
 // The bookmark index calls the external address "url" and the site's own URL "permalink".
 export async function fetchBookmarkPermalinks() {
-    const response = await fetch(`${siteOrigin}/bookmarks/data.json`, {
+    const base = micropubBaseUrl();
+    const response = await fetch(new URL("bookmarks/data.json", base).href, {
         signal: AbortSignal.timeout(10_000),
         redirect: "error",
     });
@@ -75,9 +83,10 @@ export async function fetchBookmarkPermalinks() {
     const links = [];
     for (const item of bookmarks) {
         const url = item?.permalink;
-        if (typeof url !== "string" || !URL.canParse(url, siteOrigin)) continue;
-        const link = new URL(url, siteOrigin);
-        if (link.origin === siteOrigin && /^\/bookmarks\/[^/]+\/$/.test(link.pathname)) {
+        if (typeof url !== "string" || !URL.canParse(url, base)) continue;
+        const link = new URL(url, base);
+        if (link.origin !== base.origin || !link.pathname.startsWith(base.pathname)) continue;
+        if (/^bookmarks\/[^/]+\/$/.test(link.pathname.slice(base.pathname.length))) {
             links.push({ url: link.pathname });
         }
     }

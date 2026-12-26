@@ -186,6 +186,48 @@ test("both published and newly committed bookmark permalinks are reserved across
     assert.equal(write.mock.callCount(), 1);
 });
 
+test("preview checks only its own bookmark permalinks before writing", async (t) => {
+    const { post, write, archive } = await setup(t);
+    const base = "https://preview.example.org";
+    process.env.BLOG_BRANCH = "preview";
+    process.env.SITE_BASE_URL = base;
+    archive.mock.mockImplementation(() =>
+        Response.json({
+            bookmarks: [previous, { permalink: `${base}/bookmarks/preview-only/` }],
+        }),
+    );
+
+    assert.equal((await post({ ...bookmark, name: "Preview Only" })).status, 409);
+    assert.equal(write.mock.callCount(), 0);
+    assert.equal(archive.mock.calls[0].arguments[0], `${base}/bookmarks/data.json`);
+
+    const response = await post({ ...bookmark, name: previous.title });
+    const url = `${base}/bookmarks/old-bookmark/`;
+    assert.equal(response.status, 202);
+    assert.equal(response.headers.get("Location"), url);
+    assert.deepEqual(await response.json(), { url });
+    assert.equal(write.mock.callCount(), 1);
+    assert.equal(write.mock.calls[0].arguments[0].branch, "preview");
+});
+
+test("bookmark lookup and publishing share the configured base path", async (t) => {
+    const { post, archive } = await setup(t);
+    process.env.SITE_BASE_URL = "https://example.org/site/";
+    archive.mock.mockImplementation(() =>
+        Response.json({ bookmarks: [{ permalink: "/site/bookmarks/old-bookmark/" }] }),
+    );
+    assert.equal((await post({ ...bookmark, name: previous.title })).status, 409);
+    assert.equal(
+        archive.mock.calls[0].arguments[0],
+        "https://example.org/site/bookmarks/data.json",
+    );
+    const response = await post(bookmark);
+    const url = "https://example.org/site/bookmarks/new-bookmark/";
+    assert.equal(response.status, 202);
+    assert.equal(response.headers.get("Location"), url);
+    assert.deepEqual(await response.json(), { url });
+});
+
 test("a failed GitHub write releases the bookmark for retry on the configured blog branch", async (t) => {
     const { post, write } = await setup(t);
     process.env.BLOG_REPO = "blog";
@@ -218,5 +260,22 @@ test("Micropub notes keep their existing paths without consulting the bookmark i
     assert.match(write.mock.calls[0].arguments[0].path, /^src\/notes\/2026-12-22-[a-z0-9]{5}\.md$/);
     const undated = await post({ content: "Another note.", published: "" });
     assert.match(undated.headers.get("Location"), /^https:\/\/chrismcleod\.dev\/notes\/\d{12}\/$/);
+    assert.equal(archive.mock.callCount(), 0);
+});
+
+test("Micropub notes and likes preserve the configured base path in both URLs", async (t) => {
+    const { post, archive } = await setup(t);
+    process.env.SITE_BASE_URL = "https://example.org/site";
+    const published = new Date(2026, 11, 22, 14, 3).toISOString();
+    for (const [type, properties] of [
+        ["notes", { content: "A quick note." }],
+        ["likes", { "like-of": link }],
+    ]) {
+        const response = await post({ ...properties, published });
+        const url = `https://example.org/site/${type}/202612221403/`;
+        assert.equal(response.status, 202);
+        assert.equal(response.headers.get("Location"), url);
+        assert.deepEqual(await response.json(), { url });
+    }
     assert.equal(archive.mock.callCount(), 0);
 });

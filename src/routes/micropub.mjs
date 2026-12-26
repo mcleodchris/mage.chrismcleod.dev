@@ -6,13 +6,17 @@ import { fetchBookmarkTitle } from "../utils/bookmarkTitle.mjs";
 import log from "../utils/logger.mjs";
 import { getLastUploadedImage, handleUpload } from "../utils/micropubHandlers.mjs";
 import { generateMicropubMarkdown } from "../utils/micropubMarkdown.mjs";
-import { createPostArchive, fetchBookmarkPermalinks, siteOrigin } from "../utils/postArchive.mjs";
+import {
+    createPostArchive,
+    fetchBookmarkPermalinks,
+    micropubBaseUrl,
+} from "../utils/postArchive.mjs";
 
 function datedPath(postType, published) {
     const date = new Date(published);
     const pad = (n) => n.toString().padStart(2, "0");
     const day = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`;
-    return `/${postType}s/${day}${pad(date.getHours())}${pad(date.getMinutes())}/`;
+    return `${postType}s/${day}${pad(date.getHours())}${pad(date.getMinutes())}/`;
 }
 
 function invalidRequest(res, description) {
@@ -178,8 +182,8 @@ export default function createMicropubRouter(
                 });
             }
 
-            const path = bookmark ? `/bookmarks/${post.slug}/` : datedPath(postType, published);
-            const url = new URL(path, process.env.SITE_BASE_URL || siteOrigin);
+            const path = bookmark ? `bookmarks/${post.slug}/` : datedPath(postType, published);
+            const url = new URL(path, micropubBaseUrl());
             if (bookmark && !(await bookmarks.reserve(url.pathname))) {
                 return res.status(409).json({
                     error: "invalid_request",
