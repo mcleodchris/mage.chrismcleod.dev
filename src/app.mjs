@@ -7,6 +7,7 @@ import express from "express";
 import swaggerUi from "swagger-ui-express";
 import { authenticate } from "./middleware/auth.mjs";
 import authcheckRouter from "./routes/authcheck.mjs";
+import createBuildsRouter from "./routes/builds.mjs";
 import hobbyRouter from "./routes/hobby.mjs";
 import imagesRouter from "./routes/images.mjs";
 import createMicropubRouter from "./routes/micropub.mjs";
@@ -66,6 +67,7 @@ app.use("/photos", json, photosRouter);
 app.use("/authcheck", json, authcheckRouter);
 
 app.use(authenticate);
+app.use(createBuildsRouter());
 
 // Routes accepting full posts set their own JSON body limits after authentication.
 app.use(createPublishRouter());

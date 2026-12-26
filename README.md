@@ -48,6 +48,7 @@ Send `Authorization: Bearer <SHARED_SECRET>` to protected routes. The photo webh
 - `GET /images/list` — List all image metadata
 - `GET /images/image/:index` — Get image metadata by index
 - [`GET /posts` and `POST /publish`](#blog-posts) — Find existing blog posts and create a published post
+- [`GET /builds`](#site-builds) — Check the blog and photos deployment workflows
 - [`POST /openai/generate-post-description`](#description-suggestions) — Suggest a blog post description
 - `POST /photos/webhook` — Netlify webhook for photo feed updates
 - [`POST /blog/webhook`](#cross-posting-notes-and-blog-posts) — Initialize, preview or cross-post blog posts to Mastodon (Bearer required)
@@ -66,6 +67,19 @@ curl -X POST \
 ```
 
 Replace `<your_token>` with your Bearer token, and `image.jpg` with your image file path.
+
+## Site builds
+
+Controlplane calls `GET /builds` with its usual Bearer token. Mage reads the ten most recent GitHub Actions runs of `deploy-to-bunny.yml` for each site under `GITHUB_OWNER`.
+
+| Site | Repository | Branch |
+| --- | --- | --- |
+| Blog | `BLOG_REPO` or `MICROPUB_REPO` | `BLOG_BRANCH` or `develop` |
+| Photos | `GITHUB_REPO` | `main` |
+
+The response contains `blog`, `photos` and `refreshAfterSeconds`. Each site has a `current` run (running takes priority over queued) and a `latest` completed run, ordered by update time. Runs include the build number, status or conclusion, GitHub link and update time. A missing run is `null`. A site is `null` if its configuration is missing or GitHub could not be reached for that site.
+
+For frequent checks, give Mage's `GITHUB_TOKEN` [Actions read access](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-workflow) on both repositories. Mage shares results for ten seconds. If the token is absent or GitHub returns 401, build checks use public access until Mage restarts and share results for 150 seconds to respect [GitHub's rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api). Publishing still requires a valid token with write access.
 
 ## Bookmarks
 
