@@ -1,6 +1,7 @@
 .env
 .env.*
 .depinator
+.DS_Store
 # Ignore node_modules
 node_modules/
 

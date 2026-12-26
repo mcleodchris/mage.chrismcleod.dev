@@ -16,19 +16,25 @@ export function createContentTemplate(type, data) {
 
     // The blog's YAML 1.1 reader can turn date-like titles or tags into Dates.
     const options =
-        type === "blog" ? { defaultStringType: "QUOTE_DOUBLE", defaultKeyType: "PLAIN" } : {};
+        type === "blog" || type === "bookmark"
+            ? { defaultStringType: "QUOTE_DOUBLE", defaultKeyType: "PLAIN" }
+            : {};
     const frontmatterString = stringify(frontmatter, options);
     return `---\n${frontmatterString}---\n\n${content}`;
 }
 
 // Match next.chrismcleod.dev/config/identity. A slash is a word separator,
 // including in tags, and the URL follows the title regardless of the date.
-function slug(value) {
+export function slug(value) {
     return slugify(value.replace(/[/\\]+/g, "-"), {
         replacement: "-",
         remove: /[#,&,+()$~%.'":*?<>{}]/g,
         lower: true,
     });
+}
+
+export function slugTags(tags) {
+    return [...new Set(tags.map((tag) => slug(tag.trim())).filter(Boolean))];
 }
 
 export function prepareBlogPost(data) {
@@ -67,7 +73,7 @@ export function prepareBlogPost(data) {
         id,
         date: timestamp,
         title: title.trim(),
-        tags: [...new Set(tags.map((tag) => slug(tag.trim())).filter(Boolean))],
+        tags: slugTags(tags),
     };
     if (description.trim()) fields.description = description.trim();
 

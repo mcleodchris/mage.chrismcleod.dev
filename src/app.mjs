@@ -9,7 +9,7 @@ import { authenticate } from "./middleware/auth.mjs";
 import authcheckRouter from "./routes/authcheck.mjs";
 import hobbyRouter from "./routes/hobby.mjs";
 import imagesRouter from "./routes/images.mjs";
-import micropubRouter from "./routes/micropub.mjs";
+import createMicropubRouter from "./routes/micropub.mjs";
 import notesRouter from "./routes/notes.mjs";
 import openaiRouter from "./routes/openai.mjs";
 import openapiRouter from "./routes/openapi.mjs";
@@ -73,7 +73,7 @@ app.use("/openai", openaiRouter);
 app.use(json);
 
 // Routes
-app.use("/micropub", micropubRouter);
+app.use("/micropub", createMicropubRouter());
 app.use("/notes", notesRouter);
 app.use("/images", imagesRouter);
 app.use("/hobby", hobbyRouter);

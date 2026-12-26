@@ -3,6 +3,13 @@ import { validDate } from "./validDate.mjs";
 
 export const siteOrigin = "https://chrismcleod.dev";
 
+export function micropubBaseUrl() {
+    const base = new URL(process.env.SITE_BASE_URL || siteOrigin);
+    // Resolve relative URLs under the configured directory, even for a base like /site.
+    if (!base.pathname.endsWith("/")) base.pathname += "/";
+    return base;
+}
+
 const hasClass = (name) => (node) => node.attribs.class?.split(/\s+/).includes(name);
 
 // The previous design has no JSON archive. The JSON feed only covers the latest
@@ -64,8 +71,31 @@ async function fetchPosts() {
     return links;
 }
 
+// The bookmark index calls the external address "url" and the site's own URL "permalink".
+export async function fetchBookmarkPermalinks() {
+    const base = micropubBaseUrl();
+    const response = await fetch(new URL("bookmarks/data.json", base).href, {
+        signal: AbortSignal.timeout(10_000),
+        redirect: "error",
+    });
+    if (!response.ok) throw new Error("Could not read bookmark index");
+    const { bookmarks } = await response.json();
+    const links = [];
+    for (const item of bookmarks) {
+        const url = item?.permalink;
+        if (typeof url !== "string" || !URL.canParse(url, base)) continue;
+        const link = new URL(url, base);
+        if (link.origin !== base.origin || !link.pathname.startsWith(base.pathname)) continue;
+        if (/^bookmarks\/[^/]+\/$/.test(link.pathname.slice(base.pathname.length))) {
+            links.push({ url: link.pathname });
+        }
+    }
+    if (!links.length) throw new Error("No valid bookmark permalinks");
+    return links;
+}
+
 /** Keep confirmed public links separate from writes waiting for a site build. */
-export function createPostArchive() {
+export function createPostArchive(load = fetchPosts) {
     let pending;
     let expires;
     let published = new Set();
@@ -83,7 +113,7 @@ export function createPostArchive() {
     function list() {
         if (!pending || Date.now() >= expires) {
             expires = Date.now() + 5 * 60_000;
-            pending = fetchPosts()
+            pending = load()
                 .then(index)
                 .catch((error) => {
                     pending = undefined;
