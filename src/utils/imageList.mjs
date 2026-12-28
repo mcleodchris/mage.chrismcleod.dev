@@ -58,11 +58,5 @@ export const findImageByUrl = async (container, url) => {
  * @returns {Promise<void>} A promise that resolves when the image data is saved.
  */
 export const saveImageData = async (container, image) => {
-    try {
-        // Add the image data to the container
-        const { resource: createdItem } = await container.items.create(image);
-        log.info(`Created item with id: ${createdItem.id}`);
-    } catch (error) {
-        log.error(`Failed to add item to Cosmos DB:`, error);
-    }
+    await container.items.create(image);
 };

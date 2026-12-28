@@ -1,0 +1,23 @@
+# Local performance checks
+
+These measurements use Node 24.22.0 on an Apple M4. They exercise Mage locally without credentials, production data or remote requests. Timings vary with host load. The delays and database fixtures are synthetic, so results do not predict production latency or Azure charges.
+
+To compare two commits with the same harness and installed dependencies, run the following from Mage after `npm ci`. Use a fresh temporary directory for each revision and remove it after the run. The baseline for the first change is `5e70122`.
+
+```sh
+revision=5e70122
+snapshot=$(mktemp -d)
+git archive "$revision" src | tar -x -C "$snapshot"
+cp -R bench "$snapshot/"
+ln -s "$PWD/node_modules" "$snapshot/node_modules"
+node "$snapshot/bench/uploads.mjs" ../chrismcleod.photos/src/assets/images/blog/og-preview.jpeg
+```
+
+## Bunny uploads
+
+Run `node bench/uploads.mjs [image]` with the same JPEG or PNG each time. The default is Mage's smaller avatar. The recorded run used the photo site's 1200 × 630 preview JPEG. Each iteration copies the input into a disposable directory, runs the real media handler and encoders, consumes every file stream, waits 25 ms per simulated Bunny response and acknowledges the Cosmos write immediately. Medians exclude one warmup and cover seven uploads.
+
+| 19 PUTs per photo | Peak simultaneous PUTs | First PUT to last response | Whole handler |
+| --- | ---: | ---: | ---: |
+| Sequential | 1 | 504 ms | 751 ms |
+| Original first, then four variants at a time | 4 | 158 ms | 392 ms |

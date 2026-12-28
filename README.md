@@ -68,6 +68,8 @@ curl -X POST \
 
 Replace `<your_token>` with your Bearer token, and `image.jpg` with your image file path.
 
+Mage waits for Bunny to accept the original, uploads up to four resized files at a time per image, then saves the metadata in Cosmos DB. A successful upload returns 201 with the original URL in `Location`. A failed transfer or database write can leave files in Bunny. See the [local performance checks](bench/README.md) for the comparison and how to repeat it.
+
 ## Site builds
 
 Controlplane calls `GET /builds` with its usual Bearer token. Mage reads the ten most recent GitHub Actions runs of `deploy-to-bunny.yml` for each site under `GITHUB_OWNER`.

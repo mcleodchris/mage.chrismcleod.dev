@@ -4,7 +4,7 @@
  */
 import { createReadStream } from "node:fs";
 import https from "node:https";
-import log from "./logger.mjs";
+import { pipeline } from "node:stream/promises";
 
 /**
  * Uploads a file to Bunny.net Storage.
@@ -23,7 +23,6 @@ export async function uploadToBunnyStorage(config, filePath, blobName) {
     const STORAGE_ZONE_NAME = config.storageZone;
     const ACCESS_KEY = config.accessKey;
 
-    const readStream = createReadStream(filePath);
     const options = {
         method: "PUT",
         host: HOSTNAME,
@@ -34,27 +33,19 @@ export async function uploadToBunnyStorage(config, filePath, blobName) {
         },
     };
 
-    try {
-        const responseData = await new Promise((resolve, reject) => {
-            const req = https.request(options, (res) => {
-                let data = "";
-                res.on("data", (chunk) => {
-                    data += chunk.toString("utf8");
-                });
-                res.on("end", () => {
-                    resolve(data);
-                });
+    await new Promise((resolve, reject) => {
+        const request = https.request(options, (response) => {
+            response.on("error", reject);
+            response.on("end", () => {
+                const status = response.statusCode;
+                if (status >= 200 && status < 300) resolve();
+                else reject(new Error(`Bunny upload failed (HTTP ${status})`));
             });
-            req.on("error", (error) => {
-                reject(error);
-            });
-            readStream.pipe(req);
+            response.resume();
         });
-        log.info(`bunnyStorage/uploadToBunnyStorage:: Response: ${responseData}`);
-    } catch (error) {
-        log.error(`bunnyStorage/uploadToBunnyStorage:: Error: ${error}`);
-        throw error;
-    }
+        request.on("error", reject);
+        pipeline(createReadStream(filePath), request).catch(reject);
+    });
 }
 
 /**
