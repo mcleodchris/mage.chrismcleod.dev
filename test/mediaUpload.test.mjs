@@ -82,7 +82,8 @@ test("Micropub media uploads", async (t) => {
         await upload();
         assert.equal(bunny.peak, 4);
         assert.deepEqual(bunny.events, [...Array(19).fill("PUT"), "Cosmos", "end"]);
-        const [{ original, metadata }] = create.mock.calls[0].arguments;
+        const [{ original, metadata, createdAt }] = create.mock.calls[0].arguments;
+        assert.equal(new Date(createdAt).toISOString(), createdAt);
         const urls = [
             original,
             ...Object.values(metadata)

@@ -32,3 +32,15 @@ Run `node bench/cosmos.mjs` (baseline `f02a132`). The benchmark uses the real Az
 | Shared database per process | 1 | 0.011 ms |
 
 The local CPU saving per request is small. The shared client also retains SDK connection pools and caches, following [Microsoft's lifetime guidance](https://learn.microsoft.com/en-us/azure/cosmos-db/best-practices-javascript#sdk-usage). Network effects were not measured.
+
+## Image library
+
+Run `node bench/images.mjs` (baseline `9190726`). A mock Cosmos container applies the requested bounds to 1,000 uploads with 18 variants each. The benchmark exercises the router or last-upload handler, including the mock's JSON round trip and response serialization. It checks the actual records returned. Medians cover 11 calls after a warmup.
+
+| Request | Rows returned by mock Cosmos, before → after | Response bytes, before → after | Local median, before → after |
+| --- | ---: | ---: | ---: |
+| Gallery, first 48 images | 1,000 → 49 | 1,656,801 → 78,500 | 5.369 → 0.281 ms |
+| Image at index 750 | 1,000 → 1 | 1,658 → 1,658 | 3.733 → 0.015 ms |
+| Latest upload | 1,000 → 1 | 1,618 → 1,618 | 3.733 → 0.007 ms |
+
+The page uses one lookahead record. The returned row count measures data entering Mage. Cosmos may still process skipped rows for [OFFSET LIMIT](https://learn.microsoft.com/en-us/cosmos-db/query/offset-limit) and scan the library for [substring searches](https://learn.microsoft.com/en-us/cosmos-db/query/contains). Measure request units on a representative container before drawing billing conclusions.

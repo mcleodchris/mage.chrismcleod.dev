@@ -25,6 +25,27 @@ function invalidRequest(res, description) {
 
 /**
  * @openapi
+ * /micropub/media:
+ *   get:
+ *     summary: Get the most recent image upload
+ *     tags: [Micropub]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: q
+ *         required: true
+ *         schema: { type: string, enum: [last] }
+ *     responses:
+ *       200:
+ *         description: Latest image
+ *         content:
+ *           application/json:
+ *             schema: { $ref: '#/components/schemas/Image' }
+ *       400:
+ *         description: Invalid query
+ *       404:
+ *         description: No uploads
  * /micropub/bookmark-title:
  *   post:
  *     summary: Suggest an editable title for a public web page

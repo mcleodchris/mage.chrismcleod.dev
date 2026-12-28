@@ -129,9 +129,7 @@ export async function getLastUploadedImage(req, res) {
     const { q } = req.query;
 
     if (q === "last") {
-        const images = await getImageData(req.container);
-        // get the newest entry from the images array (should be the first one)
-        const lastEntry = images[0];
+        const [lastEntry] = await getImageData(req.container, { limit: 1 });
         if (lastEntry) {
             return res.json(lastEntry);
         } else {
