@@ -71,6 +71,8 @@ Replace `<your_token>` with your Bearer token, and `image.jpg` with your image f
 
 Mage waits for Bunny to accept the original, uploads up to four resized files at a time per image, then saves the metadata in Cosmos DB. A successful upload returns 201 with the original URL in `Location`. A failed transfer or database write can leave files in Bunny. See the [local performance checks](bench/README.md) for the comparison and how to repeat it.
 
+Mage reads JPEG EXIF and PNG text from image headers asynchronously. The photo date uses JPEG `DateTimeOriginal` or a PNG header’s `Creation Time` or `creation_time` value. It falls back to upload time when unavailable or invalid, including PNG dates stored after the image data.
+
 ## Image library
 
 Call `GET /images/list?limit=48&offset=0` with the Bearer token to get `{"images":[…],"nextOffset":48}`. Pass the returned offset with the same search and limit until `nextOffset` is `null`. The server reads one extra record to check for another page. Controlplane uses this in Photos and the post editor.

@@ -2,15 +2,18 @@
 
 These measurements use Node 24.22.0 on an Apple M4. They exercise Mage locally without credentials, production data or remote requests. Timings vary with host load. The delays and database fixtures are synthetic, so results do not predict production latency or Azure charges.
 
-To compare two commits with the same harness and installed dependencies, run the following from Mage after `npm ci`. Use a fresh temporary directory for each revision and remove it after the run. The baseline for the first change is `5e70122`.
+Run each script from Mage after `npm ci`. To repeat a comparison, use the same harness on both commits with each revision’s lockfile. Substitute the baseline or corresponding change revision below. Use a fresh temporary directory for each revision and remove it after the run. The first baseline is `5e70122`.
 
 ```sh
 revision=5e70122
 snapshot=$(mktemp -d)
-git archive "$revision" src | tar -x -C "$snapshot"
+git archive "$revision" src package.json package-lock.json | tar -x -C "$snapshot"
 cp -R bench "$snapshot/"
-ln -s "$PWD/node_modules" "$snapshot/node_modules"
+(cd "$snapshot" && npm ci --ignore-scripts --no-audit --no-fund)
 node "$snapshot/bench/uploads.mjs" ../chrismcleod.photos/src/assets/images/blog/og-preview.jpeg
+node "$snapshot/bench/cosmos.mjs"
+node "$snapshot/bench/images.mjs"
+node "$snapshot/bench/metadata.mjs"
 ```
 
 ## Bunny uploads
@@ -44,3 +47,16 @@ Run `node bench/images.mjs` (baseline `9190726`). A mock Cosmos container applie
 | Latest upload | 1,000 → 1 | 1,618 → 1,618 | 3.733 → 0.007 ms |
 
 The page uses one lookahead record. The returned row count measures data entering Mage. Cosmos may still process skipped rows for [OFFSET LIMIT](https://learn.microsoft.com/en-us/cosmos-db/query/offset-limit) and scan the library for [substring searches](https://learn.microsoft.com/en-us/cosmos-db/query/contains). Measure request units on a representative container before drawing billing conclusions.
+
+## Metadata and event loop
+
+Run `node bench/metadata.mjs` (baseline `800275a`). The script creates deterministic 4,000 × 3,000 pixel fixtures outside the timed section. Each run includes a warmup followed by 11 reads per format. Results below are the medians of five runs alternating baseline and updated code. The second timing measures when a `setImmediate` scheduled just before extraction gets to run. It measures responsiveness to another callback on this workload, not total request latency.
+
+| Input | Extraction time, before → after | Callback wait, before → after |
+| --- | ---: | ---: |
+| JPEG, 12,183,773 bytes | 1.473 → 0.467 ms | 1.499 → 0.044 ms |
+| PNG, 36,066,826 bytes | 5.934 → 0.162 ms | 6.131 → 0.019 ms |
+
+The old PNG path read the whole file and then called a nonexistent `pngMetadata.read` function. Its timing includes that failure on every attempt. The updated path succeeded on every attempt. The JPEG benchmark checks the capture timestamp. The upload tests additionally exercise camera tags, both PNG date spellings and missing or invalid dates.
+
+[Sharp metadata](https://sharp.pixelplumbing.com/api-input/) reads headers asynchronously. JPEG EXIF tags retain the existing parser's names and conversions. PNG date extraction accepts the [standard Creation Time field](https://www.w3.org/TR/png-3/#11keywords) and `creation_time` when present in the header. Text stored after the PNG image data may be unavailable. Mage falls back to upload time.

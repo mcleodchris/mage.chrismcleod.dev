@@ -54,20 +54,16 @@ export async function handleUpload(req, res) {
     let creationDate = new Date().toISOString();
     try {
         if (imageFile.mimetype === "image/jpeg") {
-            exifData = extractExifData(imagePath);
-            if (exifData.DateTimeOriginal) {
+            exifData = await extractExifData(imagePath);
+            if (typeof exifData.DateTimeOriginal === "number") {
                 creationDate = new Date(exifData.DateTimeOriginal * 1000).toISOString();
             }
-            log.info(`EXIF data extracted: ${JSON.stringify(exifData)}`);
         } else if (imageFile.mimetype === "image/png") {
-            const pngMetadata = extractPngMetadata(imagePath);
-            if (pngMetadata.tEXt?.creation_time) {
-                creationDate = new Date(pngMetadata.tEXt.creation_time).toISOString();
-            }
-            log.info(`PNG metadata extracted: ${JSON.stringify(pngMetadata)}`);
+            const { creationTime } = await extractPngMetadata(imagePath);
+            if (creationTime) creationDate = new Date(creationTime).toISOString();
         }
-    } catch (error) {
-        log.warn(`Failed to extract metadata: ${error.message}`);
+    } catch {
+        log.warn("Could not read image metadata, using upload time");
     }
 
     const filename = basename(imagePath);
