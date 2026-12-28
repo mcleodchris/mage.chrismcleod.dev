@@ -21,7 +21,7 @@
     "multer": "2.4.0",
     "octokit": "5.0.5",
     "openai": "7.23.0",
-    "png-metadata": "1.0.2",
+    "sharp": "0.35.4",
     "slugify": "1.6.9",
     "swagger-jsdoc": "6.3.0",
     "swagger-ui-express": "5.0.1",

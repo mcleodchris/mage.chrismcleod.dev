@@ -6,30 +6,33 @@
  * @property {Array<Object>} metadata.webp - The webp format metadata of the image.
  * @property {Array<Object>} metadata.jpeg - The jpeg format metadata of the image.
  * @property {string} [createdAt] - The ISO string of the creation date of the image.
+ * @property {string} [alt] - Alternative text when available.
+ * @property {string} [creationDate] - Date the photo was taken.
  * @property {string} [id] - The unique identifier of the image.
  */
 
-import log from "./logger.mjs";
-
 /**
- * Retrieves image data from Azure Cosmos DB.
- * @returns {Promise<Array<ImageObject>>} A promise that resolves to an array of image data.
+ * Read newest uploads first. Single lookups and gallery pages use the same ordering.
+ * @param {import("@azure/cosmos").Container} container
+ * @param {{offset?: number, limit?: number, q?: string}} [options]
+ * @returns {Promise<ImageObject[]>}
  */
-export const getImageData = async (container) => {
-    let images = [];
-    try {
-        // Query the container
-        const querySpec = {
-            query: "SELECT c.id, c.original, c.metadata, c.createdAt, c.creationDate FROM c ORDER BY c.createdAt DESC",
-        };
-        const { resources: items } = await container.items.query(querySpec).fetchAll();
-        images = items;
-    } catch (error) {
-        log.error(error);
+export async function getImageData(container, { offset = 0, limit, q } = {}) {
+    let query = "SELECT c.id, c.original, c.metadata, c.createdAt, c.creationDate, c.alt FROM c";
+    const parameters = [];
+    if (q) {
+        query += ` WHERE CONTAINS(c.original, @q, true) OR CONTAINS(c.createdAt, @q, true)
+            OR CONTAINS(c.creationDate, @q, true) OR CONTAINS(c.alt, @q, true)`;
+        parameters.push({ name: "@q", value: q });
     }
-
-    return images;
-};
+    query += " ORDER BY c.createdAt DESC";
+    if (limit !== undefined) {
+        query += " OFFSET @offset LIMIT @limit";
+        parameters.push({ name: "@offset", value: offset }, { name: "@limit", value: limit });
+    }
+    const { resources } = await container.items.query({ query, parameters }).fetchAll();
+    return resources;
+}
 
 /**
  * Finds the image record matching a URL, whether that URL is the original
@@ -58,11 +61,5 @@ export const findImageByUrl = async (container, url) => {
  * @returns {Promise<void>} A promise that resolves when the image data is saved.
  */
 export const saveImageData = async (container, image) => {
-    try {
-        // Add the image data to the container
-        const { resource: createdItem } = await container.items.create(image);
-        log.info(`Created item with id: ${createdItem.id}`);
-    } catch (error) {
-        log.error(`Failed to add item to Cosmos DB:`, error);
-    }
+    await container.items.create({ ...image, createdAt: new Date().toISOString() });
 };

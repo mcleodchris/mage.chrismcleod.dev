@@ -17,7 +17,7 @@ import photosRouter from "./routes/photos.mjs";
 import createPublishRouter from "./routes/publish.mjs";
 import siteFeedsRouter from "./routes/siteFeeds.mjs";
 import { createBunnyStorageConfig } from "./utils/bunnyStorage.mjs";
-import { createDatabaseConnection } from "./utils/cosmosDb.mjs";
+import { getDatabase } from "./utils/cosmosDb.mjs";
 import log, { describeError } from "./utils/logger.mjs";
 import swaggerSpec from "./utils/swaggerSpec.mjs";
 
@@ -43,15 +43,7 @@ app.use((req, _, next) => {
 });
 
 app.use((req, _, next) => {
-    req.database = createDatabaseConnection(
-        process.env.COSMOS_CONNECTION_STRING,
-        process.env.COSMOS_DATABASE,
-    );
-    // req.storageContainerClient = createStorageContainerClient(
-    //   process.env.STORAGE_ACCOUNT,
-    //   process.env.STORAGE_KEY,
-    //   process.env.CONTAINER_NAME
-    // );
+    req.database = getDatabase();
     req.bunnyStorageConfig = createBunnyStorageConfig(
         process.env.BUNNY_CONTAINER,
         process.env.BUNNY_ACCESS_KEY,

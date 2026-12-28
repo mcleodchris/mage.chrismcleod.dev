@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import { basename } from "node:path";
 import { uploadToBunnyStorage } from "./bunnyStorage.mjs";
 import { extractExifData, extractPngMetadata } from "./exifExtractor.mjs";
 import { saveImage } from "./fileHandler.mjs";
@@ -53,62 +54,47 @@ export async function handleUpload(req, res) {
     let creationDate = new Date().toISOString();
     try {
         if (imageFile.mimetype === "image/jpeg") {
-            exifData = extractExifData(imagePath);
-            if (exifData.DateTimeOriginal) {
+            exifData = await extractExifData(imagePath);
+            if (typeof exifData.DateTimeOriginal === "number") {
                 creationDate = new Date(exifData.DateTimeOriginal * 1000).toISOString();
             }
-            log.info(`EXIF data extracted: ${JSON.stringify(exifData)}`);
         } else if (imageFile.mimetype === "image/png") {
-            const pngMetadata = extractPngMetadata(imagePath);
-            if (pngMetadata.tEXt?.creation_time) {
-                creationDate = new Date(pngMetadata.tEXt.creation_time).toISOString();
-            }
-            log.info(`PNG metadata extracted: ${JSON.stringify(pngMetadata)}`);
+            const { creationTime } = await extractPngMetadata(imagePath);
+            if (creationTime) creationDate = new Date(creationTime).toISOString();
         }
-    } catch (error) {
-        log.warn(`Failed to extract metadata: ${error.message}`);
+    } catch {
+        log.warn("Could not read image metadata, using upload time");
     }
 
-    //get the filename from imagePath
-    const path = imagePath.split("/");
-    const filename = path.pop();
+    const filename = basename(imagePath);
     const imageUrl = `${baseUrl}/${filename}`;
-
-    const uploadPath = process.env.UPLOAD_PATH || "images/";
-
-    // upload to Bunny
-    await uploadToBunnyStorage(req.bunnyStorageConfig, imagePath, `${uploadPath}/${filename}`);
-    log.info(`Image uploaded to Bunny Storage: ${imageUrl}`);
-    // // upload to Azure Blob Storage
-    // await uploadToAzureBlobStorage(
-    //   req.storageContainerClient,
-    //   imagePath,
-    //   `${uploadPath}/${filename}`
-    // );
-    log.info(`Image uploaded to Azure Blob Storage`);
-    await fs.unlink(imagePath);
-    log.info(`Local image deleted: ${imagePath}`);
-
-    for (const format in metadata) {
-        for (const size of metadata[format]) {
-            // upload resized images to Bunny Storage
-            await uploadToBunnyStorage(
-                req.bunnyStorageConfig,
-                size.outputPath,
-                `${uploadPath}/resized/${size.filename}`,
-            );
-            log.info(`Resized image uploaded to Bunny Storage: ${format} :: ${size.width}`);
-            // await uploadToAzureBlobStorage(
-            //   req.storageContainerClient,
-            //   size.outputPath,
-            //   `${uploadPath}/resized/${size.filename}`
-            // );
-            // log.info(
-            //   `Resized image uploaded to Azure Blob Storage: ${format} :: ${size.width}`
-            // );
-            // delete the resized image after uploading it
-            await fs.unlink(size.outputPath);
+    const uploadPath = (process.env.UPLOAD_PATH || "images").replace(/\/+$/, "");
+    const variants = Object.values(metadata).flat();
+    try {
+        await uploadToBunnyStorage(req.bunnyStorageConfig, imagePath, `${uploadPath}/${filename}`);
+        // Stop scheduling on failure and drain active uploads before deleting their files.
+        let failure;
+        const queue = variants.values();
+        async function uploadVariants() {
+            for (const size of queue) {
+                if (failure) return;
+                try {
+                    await uploadToBunnyStorage(
+                        req.bunnyStorageConfig,
+                        size.outputPath,
+                        `${uploadPath}/resized/${size.filename}`,
+                    );
+                } catch (error) {
+                    failure ??= error;
+                }
+            }
         }
+        await Promise.all(Array.from({ length: 4 }, uploadVariants));
+        if (failure) throw failure;
+    } finally {
+        await Promise.all(
+            [imagePath, ...variants.map((v) => v.outputPath)].map((file) => fs.unlink(file)),
+        );
     }
 
     // save our image data to the Cosmos DB
@@ -139,9 +125,7 @@ export async function getLastUploadedImage(req, res) {
     const { q } = req.query;
 
     if (q === "last") {
-        const images = await getImageData(req.container);
-        // get the newest entry from the images array (should be the first one)
-        const lastEntry = images[0];
+        const [lastEntry] = await getImageData(req.container, { limit: 1 });
         if (lastEntry) {
             return res.json(lastEntry);
         } else {

@@ -45,7 +45,8 @@ Send `Authorization: Bearer <SHARED_SECRET>` to protected routes. The photo webh
 ### Main Endpoints
 - [`POST /micropub`](#bookmarks) — Create a bookmark, note or like
 - `POST /micropub/media` — Upload image (multipart/form-data, Bearer token required)
-- `GET /images/list` — List all image metadata
+- [`GET /images/list`](#image-library) — Browse or search image metadata
+- `GET /micropub/media?q=last` — Get the most recent upload
 - `GET /images/image/:index` — Get image metadata by index
 - [`GET /posts` and `POST /publish`](#blog-posts) — Find existing blog posts and create a published post
 - [`GET /builds`](#site-builds) — Check the blog and photos deployment workflows
@@ -67,6 +68,19 @@ curl -X POST \
 ```
 
 Replace `<your_token>` with your Bearer token, and `image.jpg` with your image file path.
+
+Mage waits for Bunny to accept the original, uploads up to four resized files at a time per image, then saves the metadata in Cosmos DB. A successful upload returns 201 with the original URL in `Location`. A failed transfer or database write can leave files in Bunny. See the [local performance checks](bench/README.md) for the comparison and how to repeat it.
+
+Mage reads JPEG EXIF and PNG text from image headers asynchronously. The photo date uses JPEG `DateTimeOriginal` or a PNG header’s `Creation Time` or `creation_time` value. It falls back to upload time when unavailable or invalid, including PNG dates stored after the image data.
+
+## Image library
+
+Call `GET /images/list?limit=48&offset=0` with the Bearer token to get `{"images":[…],"nextOffset":48}`. Pass the returned offset with the same search and limit until `nextOffset` is `null`. The server reads one extra record to check for another page. Controlplane uses this in Photos and the post editor.
+
+- Any of `limit` (1–100, default 48), `offset` (zero-based, default 0) or `q` selects a page. Calling `/images/list` without them still returns the full array for older clients.
+- `q` matches a case-insensitive substring of the original URL, upload date, photo creation date or alt text before paging. For example, `/images/list?q=2026-12` searches the whole library. Search terms are limited to 200 characters.
+- Images are ordered by `createdAt` descending. New uploads store this timestamp separately from the photo’s `creationDate`. Refresh from offset 0 after new uploads because offsets may shift.
+- `GET /images/image/:index` and `GET /micropub/media?q=last` request one record each. Invalid indices or paging parameters return 400. A missing record returns 404.
 
 ## Site builds
 
