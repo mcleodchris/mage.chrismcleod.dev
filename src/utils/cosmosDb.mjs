@@ -1,18 +1,13 @@
 import { CosmosClient } from "@azure/cosmos";
 
-/**
- * Creates a connection to the Cosmos DB.
- * @returns {import("@azure/cosmos").Database} The database instance.
- */
-export function createDatabaseConnection(connectionString, databaseName) {
-    // Create a new CosmosClient
-    const client = new CosmosClient(connectionString || "your-connection-string");
+/** @type {import("@azure/cosmos").Database | undefined} */
+let database;
 
-    // Get a reference to the database and the container
-    /**
-     * The database instance for Cosmos DB.
-     * @type {import("@azure/cosmos").Database}
-     */
-    const database = client.database(databaseName || "your-database");
+// Initialise after dotenv, then keep the SDK's connection pool and caches across requests.
+export function getDatabase() {
+    if (!database) {
+        const client = new CosmosClient(process.env.COSMOS_CONNECTION_STRING);
+        database = client.database(process.env.COSMOS_DATABASE || "your-database");
+    }
     return database;
 }
